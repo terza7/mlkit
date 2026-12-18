@@ -162,6 +162,33 @@ def check_activation_gradient(activation, input_array, random_generator, epsilon
     return relative_error(analytic_grad, numerical_gradient(surrogate_loss, point, epsilon))
 
 
+def check_loss_gradient(loss, y_true, y_pred, epsilon=1e-5):
+    """Relative error between ``loss.gradient`` and finite differences.
+
+    A loss is already a scalar function of ``y_pred`` (for fixed targets), so
+    no surrogate is needed: ``loss.value(y_true, .)`` is differentiated
+    numerically and compared with ``loss.gradient(y_true, y_pred)``. This
+    also verifies the averaging convention: a gradient that forgets (or
+    doubles) the factor ``1/n`` gives a relative error far above any
+    tolerance.
+
+    Args:
+        loss (Loss): Object with ``value`` and ``gradient``.
+        y_true (array_like): Targets, passed unchanged to both methods.
+        y_pred (array_like): Test point. Keep it away from kinks (MAE at
+            zero residual, Huber at ``|r| = delta``, hinge at margin 0) and
+            from the probability clipping bounds of the cross-entropies.
+        epsilon (float, optional): Perturbation size. Default 1e-5.
+
+    Returns:
+        float: `relative_error` between the analytic and numerical gradients.
+    """
+    point = np.array(y_pred, dtype=np.float64)
+    analytic_grad = loss.gradient(y_true, point)
+    numerical_grad = numerical_gradient(lambda p: loss.value(y_true, p), point, epsilon)
+    return relative_error(analytic_grad, numerical_grad)
+
+
 def relative_error(analytic_grad, numerical_grad, floor=1e-12):
     """Scale-independent distance between two gradients.
 

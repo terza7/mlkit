@@ -1,13 +1,18 @@
-"""Validation helpers for hyperparameters, shared by several mlkit modules (private).
+"""Validation helpers shared by several mlkit modules (private).
 
-Hyperparameters are checked once, in the constructor, so that a bad value
-fails immediately with a clear message instead of producing NaN deep inside
-training.
+* `finite_float`: hyperparameters, checked once in the constructor, so that
+  a bad value fails immediately with a clear message instead of producing NaN
+  deep inside training.
+* `as_float_array`: array arguments (inputs, targets, gradients), converted
+  to float64 after rejecting data that are not real numbers.
 """
 
 import numbers
 
 import numpy as np
+
+
+_REAL_DTYPE_KINDS = "biuf"  # NumPy dtype kinds: bool, signed int, unsigned int, float
 
 
 def finite_float(value, name):
@@ -44,3 +49,32 @@ def finite_float(value, name):
     if not np.isfinite(value):
         raise ValueError(f"{name} must be finite, got {value}")
     return value
+
+
+def as_float_array(array, name=None):
+    """Convert to a float64 ndarray (no copy if it already is one).
+
+    Only boolean, integer and floating-point data are accepted. NumPy itself
+    would silently turn the string ``"1.5"`` into 1.5 and ``None`` into NaN,
+    and complex numbers have no meaningful place in a real-valued model.
+
+    The result may be the argument itself (a float64 ndarray is returned
+    unchanged), so callers must not modify it in place.
+
+    Args:
+        array (array_like): Data to convert (any shape).
+        name (str, optional): Argument name used in the error message.
+
+    Returns:
+        np.ndarray: float64 array with the shape of `array`.
+
+    Raises:
+        TypeError: If the data are strings, objects (e.g. ``None``), complex
+            numbers or any other non-real type.
+        ValueError: (from NumPy) for ragged nested lists.
+    """
+    array = np.asarray(array)
+    if array.dtype.kind not in _REAL_DTYPE_KINDS:
+        target = f" for {name}" if name else ""
+        raise TypeError(f"expected real numbers{target}, got an array of dtype {array.dtype}")
+    return array.astype(np.float64, copy=False)

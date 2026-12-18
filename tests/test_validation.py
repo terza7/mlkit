@@ -5,7 +5,7 @@ import fractions
 import numpy as np
 import pytest
 
-from mlkit._validation import finite_float
+from mlkit._validation import as_float_array, finite_float
 
 
 @pytest.mark.parametrize("value, expected", [
@@ -56,3 +56,36 @@ def test_integer_too_large_for_float_raises_value_error(huge):
     """float(10**400) raises OverflowError in Python; it is reported as non-finite."""
     with pytest.raises(ValueError, match="x must be finite"):
         finite_float(huge, "x")
+
+
+# as_float_array -------------------------------------------------------------
+@pytest.mark.parametrize("data", [
+    [1, 2, 3], [[True, False]], np.arange(4, dtype=np.int8), np.arange(4, dtype=np.uint64),
+    np.float32([0.5, 1.5]), 3, 2.5, np.float16(1.0), [],
+])
+def test_as_float_array_converts_real_data_to_float64(data):
+    result = as_float_array(data)
+    assert isinstance(result, np.ndarray) and result.dtype == np.float64
+    np.testing.assert_array_equal(result, np.asarray(data, dtype=np.float64))
+
+
+def test_as_float_array_returns_a_float64_array_unchanged():
+    array = np.ones((2, 3))
+    assert as_float_array(array) is array
+
+
+@pytest.mark.parametrize("data", [["1.5"], [None], [1 + 2j], np.array(["2020-01-01"], dtype="datetime64[D]"),
+                                  [object()], np.array([b"1"])])
+def test_as_float_array_rejects_non_real_data(data):
+    with pytest.raises(TypeError, match="expected real numbers, got an array of dtype"):
+        as_float_array(data)
+
+
+def test_as_float_array_names_the_argument_in_the_error():
+    with pytest.raises(TypeError, match="expected real numbers for y_pred"):
+        as_float_array(["a"], "y_pred")
+
+
+def test_as_float_array_rejects_ragged_lists_with_value_error():
+    with pytest.raises(ValueError):
+        as_float_array([[1.0, 2.0], [3.0]])

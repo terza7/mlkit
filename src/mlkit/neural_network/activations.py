@@ -33,28 +33,7 @@ Math and derivations: docs/chapters/activations.tex.
 
 import numpy as np
 
-from mlkit._validation import finite_float
-
-
-_NUMERIC_KINDS = "biuf"  # NumPy dtype kinds: bool, signed int, unsigned int, float
-
-
-def _as_float_array(array):
-    """Convert to a float64 ndarray (no copy if it already is one).
-
-    Only boolean, integer and floating-point data are accepted. NumPy itself
-    would silently turn the string ``"1.5"`` into 1.5 and ``None`` into NaN,
-    and complex numbers have no meaningful real-valued activation.
-
-    Raises:
-        TypeError: If the data are strings, objects (e.g. ``None``), complex
-            numbers or any other non-real type.
-        ValueError: (from NumPy) for ragged nested lists.
-    """
-    array = np.asarray(array)
-    if array.dtype.kind not in _NUMERIC_KINDS:
-        raise TypeError(f"expected real numbers, got an array of dtype {array.dtype}")
-    return array.astype(np.float64, copy=False)
+from mlkit._validation import as_float_array, finite_float
 
 
 def stable_sigmoid(input_array):
@@ -80,7 +59,7 @@ def stable_sigmoid(input_array):
         np.ndarray: float64 values in [0, 1] with the shape of the input.
         NaN inputs give NaN outputs, without a warning.
     """
-    x = _as_float_array(input_array)
+    x = as_float_array(input_array)
     exp_of_negative_abs = np.exp(-np.abs(x))
     denominator = 1.0 + exp_of_negative_abs
     return np.where(x >= 0, 1.0 / denominator, exp_of_negative_abs / denominator)
@@ -126,7 +105,7 @@ class Activation:
         Raises:
             TypeError: If `input_array` does not contain real numbers.
         """
-        input_array = _as_float_array(input_array)
+        input_array = as_float_array(input_array)
         output = self._forward(input_array, training)
         # Set only after _forward succeeded, so a failed forward (e.g. a
         # Softmax shape error) cannot leave a half-updated cache behind.
@@ -151,7 +130,7 @@ class Activation:
         """
         if self._input_shape is None:
             raise RuntimeError("backward() called before forward()")
-        upstream_grad = _as_float_array(upstream_grad)
+        upstream_grad = as_float_array(upstream_grad)
         if upstream_grad.shape != self._input_shape:
             raise ValueError(
                 f"upstream_grad shape {upstream_grad.shape} does not match "

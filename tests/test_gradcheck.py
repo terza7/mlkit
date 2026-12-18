@@ -8,7 +8,10 @@ helper cannot hide a bug in the other).
 import numpy as np
 import pytest
 
-from gradcheck import check_activation_gradient, numerical_gradient, relative_error
+from gradcheck import (
+    check_activation_gradient, check_loss_gradient, numerical_gradient, relative_error,
+)
+from mlkit.losses import MSE, Loss
 from mlkit.neural_network.activations import Activation, Tanh
 
 
@@ -362,3 +365,46 @@ def test_check_activation_gradient_does_not_modify_the_input():
     original = point.copy()
     check_activation_gradient(Tanh(), point, np.random.default_rng(0))
     np.testing.assert_array_equal(point, original)
+
+
+class _MSEWithoutAveraging(Loss):
+    """Value is the mean, but the gradient forgets the factor 1/M."""
+
+    def _value(self, y_true, y_pred):
+        return np.mean((y_pred - y_true) ** 2)
+
+    def _gradient(self, y_true, y_pred):
+        return 2.0 * (y_pred - y_true)
+
+
+class _MSEWithWrongSign(Loss):
+    def _value(self, y_true, y_pred):
+        return np.mean((y_pred - y_true) ** 2)
+
+    def _gradient(self, y_true, y_pred):
+        return 2.0 * (y_true - y_pred) / y_pred.size
+
+
+def test_check_loss_gradient_passes_for_a_correct_loss():
+    rng = np.random.default_rng(0)
+    y_true, y_pred = rng.normal(size=(5, 3)), rng.normal(size=(5, 3))
+    assert check_loss_gradient(MSE(), y_true, y_pred) < 1e-8
+
+
+@pytest.mark.parametrize("broken, minimum_error", [
+    (_MSEWithoutAveraging, 0.8),   # gradient 15 times too large: rel = 14/16
+    (_MSEWithWrongSign, 0.99),     # opposite direction: rel = 1
+])
+def test_check_loss_gradient_detects_broken_gradients(broken, minimum_error):
+    rng = np.random.default_rng(1)
+    y_true, y_pred = rng.normal(size=(5, 3)), rng.normal(size=(5, 3))
+    assert check_loss_gradient(broken(), y_true, y_pred) > minimum_error
+
+
+def test_check_loss_gradient_does_not_modify_its_arguments():
+    rng = np.random.default_rng(2)
+    y_true, y_pred = rng.normal(size=(4, 2)), rng.normal(size=(4, 2))
+    originals = y_true.copy(), y_pred.copy()
+    check_loss_gradient(MSE(), y_true, y_pred)
+    np.testing.assert_array_equal(y_true, originals[0])
+    np.testing.assert_array_equal(y_pred, originals[1])

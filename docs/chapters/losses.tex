@@ -1,0 +1,361 @@
+% Documents src/mlkit/losses.py.
+\section{Loss functions (\texttt{losses.py})}
+\label{sec:losses}
+
+\subsection{Idea of the file}
+
+Training a model means minimizing a single number, the \emph{loss}, which
+measures how far the model outputs $P$ (predictions) are from the targets
+$Y$. The file \code{src/mlkit/losses.py} provides eight losses with the same
+interface:
+\begin{itemize}
+  \item \code{value(y_true, y_pred)}: the loss $L(Y, P)$ as a Python float;
+  \item \code{gradient(y_true, y_pred)}: the matrix $\partial L/\partial P$,
+        with the shape of $P$. It is the upstream gradient $G$ that starts
+        backpropagation through the network.
+\end{itemize}
+The losses are:
+\begin{itemize}
+  \item regression: \code{MSE}, \code{MAE}, \code{Huber};
+  \item classification with probabilities:
+        \code{BinaryCrossentropy},\\ \code{CategoricalCrossentropy},
+        \code{SparseCategoricalCrossentropy};
+  \item classification with raw scores: \code{BinaryHinge},
+        \code{CategoricalHinge}.
+\end{itemize}
+The losses live at the top of
+\pkg{mlkit}, not in \code{neural_network}, because later models (linear
+models, SVMs) use them too.
+
+Notation: $P, Y \in \R^{N\times K}$ with $N$ samples (rows) and $K$ outputs
+or classes (columns), $p_{ik}$ and $y_{ik}$ their entries, $M = NK$ the number
+of elements and $r_{ik} = p_{ik} - y_{ik}$ the residuals.
+
+\subsection{Conventions}
+\label{sec:loss-conventions}
+
+\paragraph{The loss owns the averaging.} Every loss is a mean, and its
+gradient already contains the factor $1/N$ or $1/M$:
+\begin{itemize}
+  \item \emph{element-wise} losses (\code{MSE}, \code{MAE}, \code{Huber},
+        \code{BinaryCrossentropy} and \code{BinaryHinge}) average over all
+        elements, $L = \frac1M \sum_{i,k} \ell(y_{ik}, p_{ik})$;
+  \item \emph{categorical} losses (the two categorical cross-entropies and
+        \code{CategoricalHinge}) are $L = \frac1N \sum_i \ell(y_{i\cdot},
+        p_{i\cdot})$: a row (one sample) is one distribution or one score
+        vector, so the classes are summed and the samples averaged.
+\end{itemize}
+Why the loss and not the layers: the gradient of a mean is the mean of the
+gradients, $\partial L/\partial p_{ik} = \frac1N\,\partial \ell_i/\partial
+p_{ik}$. If the factor $\frac1N$ is already in $G$, every layer can compute
+plain batch \emph{sums} (e.g.\ $\partial L/\partial W = X^\top G$ in a dense
+layer) and still obtain the gradient of the mean loss. Dividing once more in
+a layer would scale the gradient by $\frac1N$ twice. Consequences checked by
+the tests: duplicating a batch leaves the value unchanged and halves every
+gradient entry, and the value is the mean of the single-sample values.
+
+\paragraph{Template method.} As for activations, the base class \code{Loss}
+implements the public \code{value} and \code{gradient} once: they convert
+both arguments to float64 (non-real data raise \code{TypeError}), require
+\code{y_pred} to be a non-empty 2-D array and \code{y_true} to have exactly
+the same shape (no broadcasting; \code{ValueError} otherwise), and then call
+the hooks \code{_prepare_targets}, \code{_value} and \code{_gradient}. A
+subclass overrides \code{_prepare_targets} for extra checks (probabilities
+in $[0,1]$, valid labels).
+
+\paragraph{Non-finite input.} NaN or $\pm\infty$ in the input gives NaN or
+$\pm\infty$ in the output, silently: the hooks run under
+\code{np.errstate(invalid="ignore")}, because an invalid operation such as
+$\infty - \infty$ can only come from non-finite input and the NaN result
+already reports it. A result that truly exceeds the float64 range overflows
+with a warning (the only case is \code{MSE} with residuals above
+$\approx 1.3\cdot10^{154}$, whose square is not representable).
+
+\subsection{Regression losses}
+\label{sec:regression-losses}
+
+\paragraph{MSE.} The mean squared error and its gradient are
+\[
+  L = \frac1M \sum_{i,k} r_{ik}^2,
+  \qquad
+  \frac{\partial L}{\partial p_{ik}} = \frac{2 r_{ik}}{M}.
+\]
+For a constant prediction $c$ of scalar targets $y_1,\dots,y_N$,
+$\frac{d}{dc}\frac1N\sum_i (c - y_i)^2 = \frac2N \sum_i (c - y_i) = 0$ gives
+$c = \bar y$: MSE is minimized by the mean. Squaring makes large residuals
+dominate, so a few outliers can pull the fit. Statistically, MSE is (up to
+constants) the negative log-likelihood of Gaussian noise
+$y = p + \mathcal{N}(0,\sigma^2)$.
+
+\paragraph{MAE.} The mean absolute error is
+\[
+  L = \frac1M \sum_{i,k} |r_{ik}|,
+  \qquad
+  \frac{\partial L}{\partial p_{ik}} = \frac{\operatorname{sign}(r_{ik})}{M},
+\]
+where at $r = 0$ the derivative does not exist and the sub-gradient $0$ is
+used (\code{np.sign(0) = 0}). For a constant prediction, the derivative
+$\frac1N\sum_i \operatorname{sign}(c - y_i)$ counts the targets below $c$
+minus those above, which changes sign at the median: MAE is minimized by the
+median. Every element contributes a gradient of magnitude at most $1/M$, so
+outliers have bounded influence.
+
+\paragraph{Huber.} Huber combines both. For a threshold $\delta > 0$,
+\[
+  h(r) =
+  \begin{cases}
+    \tfrac12 r^2, & |r| \le \delta,\\[2pt]
+    \delta\bigl(|r| - \tfrac12\delta\bigr), & |r| > \delta,
+  \end{cases}
+  \qquad L = \frac1M \sum_{i,k} h(r_{ik}).
+\]
+At $|r| = \delta$ both pieces have the value $\tfrac12\delta^2$ and the
+slope $\pm\delta$, so $h$ is continuously differentiable with
+\[
+  h'(r) = \operatorname{clip}(r, -\delta, \delta),
+  \qquad
+  \frac{\partial L}{\partial p_{ik}} = \frac{\operatorname{clip}(r_{ik}, -\delta, \delta)}{M}.
+\]
+Small residuals are treated like MSE (with a factor $\tfrac12$: Huber equals
+\emph{half} the MSE when every $|r| \le \delta$), large ones like MAE (Huber
+equals $\delta\cdot\mathrm{MAE} - \tfrac12\delta^2$ when every
+$|r| \ge \delta$). The gradient is bounded by $\delta/M$.
+
+\emph{Branch-free evaluation.} With $q = \min(|r|, \delta)$,
+\[
+  h(r) = q\bigl(|r| - \tfrac12 q\bigr):
+\]
+for $|r| \le \delta$, $q = |r|$ gives $|r|\cdot\tfrac12|r| = \tfrac12 r^2$;
+for $|r| > \delta$, $q = \delta$ gives the linear piece. Unlike the textbook
+form evaluated with \code{np.where}, this never squares a large residual, so
+$r = 10^{300}$ gives the finite value $\delta(10^{300} - \delta/2)$ instead of
+an overflow in the discarded branch.
+
+\subsection{Cross-entropy losses}
+\label{sec:crossentropy}
+
+\paragraph{Binary cross-entropy.} Each element $p_{ik}$ is the predicted
+probability that the binary label $y_{ik}$ is $1$ (one independent binary
+problem per column, e.g.\ after a \code{Sigmoid} layer). The negative
+log-likelihood of a Bernoulli variable, averaged, is
+\[
+  L = -\frac1M \sum_{i,k} \bigl[y_{ik}\ln p_{ik} + (1 - y_{ik})\ln(1 - p_{ik})\bigr].
+\]
+Differentiating one term,
+\[
+  \frac{\partial L}{\partial p} = \frac1M\left(-\frac{y}{p} + \frac{1-y}{1-p}\right)
+  = \frac1M\,\frac{-y(1-p) + (1-y)p}{p(1-p)}
+  = \frac1M\,\frac{p - y}{p(1-p)} .
+\]
+Soft labels $y \in [0,1]$ are allowed. The gradient vanishes at $p = y$, and
+the minimum value there is the binary entropy
+$-y\ln y - (1-y)\ln(1-y)$, which is $0$ only for hard labels.
+
+\paragraph{Sigmoid followed by BCE.} If $p = \sigma(z)$, then
+$\partial p/\partial z = p(1-p)$ (Section~\ref{sec:sigmoid-tanh}) and
+\[
+  \frac{\partial L}{\partial z} = \frac1M\,\frac{p-y}{p(1-p)}\cdot p(1-p)
+  = \frac{p - y}{M}.
+\]
+The two large factors cancel: this is why sigmoid and binary cross-entropy
+belong together.
+
+\paragraph{Categorical cross-entropy.} Each row $p_{i\cdot}$ is a predicted
+distribution over $K$ classes (e.g.\ after a \code{Softmax} layer) and each
+row $y_{i\cdot}$ a target distribution (one-hot or soft, non-negative,
+summing to $1$):
+\[
+  L = -\frac1N \sum_i \sum_k y_{ik} \ln p_{ik},
+  \qquad
+  \frac{\partial L}{\partial p_{ik}} = -\frac{y_{ik}}{N\,p_{ik}} .
+\]
+For a one-hot row with true class $c$ this is $-\ln p_{ic}$, the negative
+log-probability of the correct class.
+
+\paragraph{Softmax followed by CCE, and why the row sums are checked.} Let
+$p = \operatorname{softmax}(z)$ for one row and $g_k = -y_k/(N p_k)$. By
+Section~\ref{sec:softmax},
+\[
+  \frac{\partial L}{\partial z_j} = p_j\Bigl(g_j - \sum_k g_k p_k\Bigr)
+  = p_j\Bigl(-\frac{y_j}{N p_j} + \frac1N\sum_k y_k\Bigr)
+  = \frac{p_j \sum_k y_k - y_j}{N}.
+\]
+This is the familiar $(p_j - y_j)/N$ \emph{only if} $\sum_k y_k = 1$. A target
+row that does not sum to $1$ silently gives a different gradient, so
+\code{CategoricalCrossentropy} rejects rows whose sum differs from $1$ by
+more than $10^{-6}$ (\code{ROW_SUM_TOLERANCE}, which tolerates rounding in
+soft labels) and rejects negative entries.
+
+\paragraph{Sparse categorical cross-entropy.} With integer labels
+$c_i \in \{0,\dots,K-1\}$ instead of one-hot rows,
+\[
+  L = -\frac1N \sum_i \ln p_{i c_i},
+  \qquad
+  \frac{\partial L}{\partial p_{ik}} =
+  \begin{cases} -1/(N p_{i c_i}), & k = c_i,\\ 0, & \text{otherwise}, \end{cases}
+\]
+which equals \code{CategoricalCrossentropy} with the one-hot encoding of the
+labels, without building it. Labels must have shape $(N,)$; integers of any
+type and floats with integral values are accepted, booleans are not
+(\code{TypeError}), and non-integral, non-finite or out-of-range labels raise
+\code{ValueError}. Because the formula reads only the label column, a NaN in
+another column would be invisible; to behave exactly like the one-hot
+version (where $0\cdot\ln(\text{NaN}) = \text{NaN}$), any NaN in
+\code{y_pred} makes the value NaN and the gradient NaN at that element.
+
+\paragraph{Clipping.} A probability of exactly $0$ for the correct class
+would give $-\ln 0 = \infty$ and a division by zero, which a saturated
+sigmoid or softmax can produce in float64. All three cross-entropies first
+clip
+\[
+  \hat p = \operatorname{clip}\bigl(p,\ 10^{-12},\ 1 - 10^{-12}\bigr)
+  \qquad (\text{\code{PROBABILITY_CLIP}} = 10^{-12}),
+\]
+so a single element costs at most $-\ln 10^{-12} \approx 27.6$, and a correct
+hard prediction costs about $10^{-12}$ instead of $0$.
+
+The \emph{gradient} is the formula above evaluated at $\hat p$, not the
+derivative of the clipped function. The latter would be $0$ wherever $p$ was
+clipped, so a confidently wrong saturated output would never receive a
+learning signal. The price is that at clipped points the gradient is not the
+exact derivative of the reported value, which is why gradient checks keep
+$p$ away from the bounds.
+
+In \code{BinaryCrossentropy}, $\ln(1-p)$ is computed as
+$\operatorname{log1p}(-p)$: for $p = 10^{-10}$, $1 - p$ rounds and
+$\ln(1-p)$ loses about ten of its sixteen digits, while \code{log1p} keeps
+full relative precision.
+
+\paragraph{Design note: probabilities, not logits.} An alternative design
+feeds the \emph{logits} $z$ into the loss and fuses softmax and
+cross-entropy: $L = \frac1N\sum_i\bigl(\operatorname{logsumexp}(z_{i\cdot}) -
+z_{ic_i}\bigr)$ with gradient $(p - y)/N$. It needs no clipping and is exact
+even for extreme logits. \pkg{mlkit} keeps \code{Softmax} and \code{Sigmoid}
+as separate layers (as in the roadmap) and therefore uses probabilities; the
+clipping above makes this safe, and the separated gradients still combine to
+$(p - y)/N$, which the tests verify. A fused variant can be added later if a
+real need appears.
+
+\subsection{Hinge losses}
+\label{sec:hinge}
+
+Hinge losses work with raw \emph{scores} $s$ (any real numbers, no sigmoid or
+softmax) and only penalize predictions that are wrong or correct with too
+small a margin; they are the losses of support vector machines.
+
+\paragraph{Binary hinge.} With labels $y \in \{-1, +1\}$,
+\[
+  L = \frac1M \sum_{i,k} \max(0,\ 1 - y_{ik} s_{ik}),
+  \qquad
+  \frac{\partial L}{\partial s_{ik}} =
+  \begin{cases} -y_{ik}/M, & 1 - y_{ik}s_{ik} > 0,\\ 0, & \text{otherwise}. \end{cases}
+\]
+At the kink $y s = 1$ the sub-gradient $0$ is used. The code computes the
+indicator with \code{np.heaviside(1 - y*s, 0)}, which is $1$ for positive,
+$0$ for non-positive and NaN for NaN arguments, so NaN propagates. Labels in
+$\{0, 1\}$ are accepted and $0$ is mapped to $-1$; a batch that contains both
+$-1$ and $0$ is ambiguous and raises \code{ValueError}.
+
+\paragraph{Categorical hinge (Crammer--Singer).} For one sample with true
+class $t$ and score vector $s$,
+\[
+  \ell = \max\Bigl(0,\ 1 + \max_{j \ne t} s_j - s_t\Bigr),
+  \qquad L = \frac1N \sum_i \ell_i .
+\]
+The true class must beat the hardest competitor by a margin of $1$. With
+$j^\ast = \arg\max_{j\ne t} s_j$, the margin is a difference of two scores,
+so where $\ell > 0$
+\[
+  \frac{\partial \ell}{\partial s_{j^\ast}} = +1,\qquad
+  \frac{\partial \ell}{\partial s_t} = -1,\qquad
+  \frac{\partial \ell}{\partial s_k} = 0 \text{ otherwise},
+\]
+and $\partial L/\partial s = \partial\ell/\partial s\,/N$. Each violated row
+of the gradient therefore has exactly two non-zero entries and sums to $0$;
+adding a constant to all scores of a row changes nothing. Ties for $j^\ast$
+go to the lowest index (\code{np.argmax}). Targets must be one-hot and
+$K \ge 2$.
+
+\emph{Implementation.} $s_t$ is read by indexing, not as $\sum_k y_k s_k$:
+with a score of $-\infty$ in an unrelated class, $0\cdot(-\infty) =
+\text{NaN}$ would poison the row. The true class is excluded from the
+maximum by setting its score to $-\infty$ in a copy.
+
+\paragraph{Relation between the two.} For $K = 2$, write $d = s_1 - s_0$ and
+$y = +1$ if the true class is $1$, else $-1$. Then
+$1 + s_{\text{other}} - s_{\text{true}} = 1 - y d$, so the categorical hinge
+equals the binary hinge of the score difference, and its gradient is
+$\pm$ the binary gradient in the two columns. The tests check this identity.
+
+\subsection{Tests}
+\label{sec:losses-tests}
+
+The tests are in \code{tests/test_losses.py}. Each loss has a \emph{case
+generator} that produces valid targets and predictions away from the kinks
+(zero residual for MAE, $|r| = \delta$ for Huber, margin $0$ and ties for the
+hinge losses) and with probabilities at least $0.2/K$: the truncation error
+of the central difference of $-\ln p$ relative to its derivative is about
+$\eps^2/(3p^2)$, so probabilities near $0$ would make a correct gradient look
+wrong. The helper \code{check_loss_gradient} (\code{tests/gradcheck.py})
+compares \code{gradient} with the numerical gradient of \code{value}; it is
+tested in \code{tests/test_gradcheck.py}, including a loss that forgets the
+factor $1/M$ and one with the wrong sign.
+
+% Ragged right: long test names break after "_" without stretching the lines.
+\begingroup
+\raggedright
+\begin{enumerate}
+  \item \emph{Gradients and averaging.} Every loss (including Huber with
+        $\delta = 0.3, 1, 5$) for four shapes, three seeds and a batch of
+        64; duplicating or permuting the batch; the value as the mean of
+        single-sample values:
+        \code{test_gradient_matches_finite_differences},
+        \code{test_duplicating_the_batch_keeps_the_value_and_halves_the_gradient},
+        \code{test_gradient_is_single_sample_gradient_divided_by_the_count}.
+  \item \emph{Hand-computed values and gradients} for every loss, including
+        soft labels, labels $\{0,1\}$ for the binary hinge and Huber with
+        $\delta = 2$: \code{test_hand_computed_values},
+        \code{test_hand_computed_gradients}.
+  \item \emph{Naive references:} plain Python loops with the \code{math}
+        module: \code{test_matches_naive_loop_implementation}.
+  \item \emph{Properties and relations} derived in this chapter: mean and
+        median minimizers, Huber as half MSE and as shifted MAE, continuity
+        at $|r| = \delta$, the BCE minimum at $p = y$, BCE as two-class CCE,
+        sparse CCE equal to one-hot CCE, the two-class categorical hinge as
+        a binary hinge, two non-zero gradient entries per violated row, ties,
+        and descent along $-\nabla L$:
+        \code{test_two_class_categorical_hinge_is_binary_hinge_on_the_score_difference},
+        \code{test_sparse_equals_categorical_crossentropy_with_one_hot_labels}.
+  \item \emph{With activations:} sigmoid + BCE gives $(p-y)/M$, softmax +
+        CCE (one-hot and soft) and softmax + sparse CCE give $(p-y)/N$, and
+        composed gradients with respect to the logits match finite
+        differences:
+        \code{test_softmax_followed_by_categorical_crossentropy_gives_p_minus_y_over_n}.
+  \item \emph{Numerics:} probabilities exactly $0$ and $1$, the clip bound as
+        the maximum cost, the gradient at clipped points, \code{log1p}
+        precision, residuals and scores of $10^{300}$ without overflow, the
+        documented MSE overflow, NaN propagating to exactly the right
+        elements or rows, and infinite inputs:
+        \code{test_gradient_at_clipped_probabilities_is_the_formula_at_the_clip_bound},
+        \code{test_categorical_hinge_infinite_score_in_an_unrelated_class_does_not_poison_the_true_score}.
+  \item \emph{Validation and contract:} 2-D non-empty predictions, exact
+        target shapes (also broadcastable ones), \code{TypeError} for non-real
+        data, probability ranges, row sums and their tolerance, every kind of
+        invalid sparse label, hinge label sets, one-hot checks, the Huber
+        $\delta$, arguments never modified, read-only, list, integer,
+        non-contiguous and Fortran-ordered inputs, statelessness, and a
+        custom subclass inheriting the validation:
+        \code{test_sparse_labels_are_validated},
+        \code{test_target_shape_must_equal_prediction_shape_even_if_broadcastable}.
+\end{enumerate}
+\endgroup
+
+\paragraph{Mutation testing.} The suite was verified by injecting 45 bugs
+into \code{losses.py}, one at a time: a missing factor $2$ or $1/M$,
+averaging over the wrong count, flipped signs, a sub-gradient of $1$ at the
+kinks, Huber without the gradient clip or with the overflowing textbook form,
+no clipping or a clip bound of $10^{-7}$, $\ln(1-p)$ instead of
+\code{log1p}, every missing validation, NaN not propagated in sparse CCE and
+the binary hinge, the true class not excluded from the categorical hinge
+maximum, the true score read as $\sum_k y_k s_k$, and others. Every one makes
+at least one test fail.
