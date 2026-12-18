@@ -1,0 +1,142 @@
+% Documents src/mlkit/parameter.py.
+\section{Trainable parameters (\texttt{parameter.py})}
+\label{sec:parameter}
+
+\subsection{Idea of the file}
+
+Training changes the \emph{parameters} $\theta$ of a model (for a dense
+layer: the weight matrix $W$ and the bias vector $b$) so as to decrease the
+loss. Three parts of the library touch every parameter:
+\begin{enumerate}
+  \item the \emph{layer} owns it and reads its value in \code{forward};
+  \item \emph{backpropagation} writes the gradient
+        $\nabla_\theta L$ in the layer's \code{backward};
+  \item the \emph{optimizer} reads value and gradient and assigns a new value,
+        in the simplest case $\theta \gets \theta - \eta\,\nabla_\theta L$
+        with a learning rate $\eta > 0$.
+\end{enumerate}
+The class \code{Parameter} in \code{src/mlkit/parameter.py} is the object
+they share: a named float64 array \code{value} with a fixed shape and an
+optional gradient \code{grad} of the same shape. It lives at the top of
+\pkg{mlkit} because optimizers, which are not specific to neural networks,
+use it too.
+
+\subsection{Why gradient descent decreases the loss}
+\label{sec:gradient-step}
+
+This is the contract the class exists for. For a differentiable loss and a
+small step $\Delta\theta$, Taylor's theorem gives
+\[
+  L(\theta + \Delta\theta) = L(\theta) + \nabla L(\theta)^\top \Delta\theta
+  + O(\norm{\Delta\theta}^2).
+\]
+With $\Delta\theta = -\eta\,\nabla L(\theta)$,
+\[
+  L(\theta - \eta\nabla L) = L(\theta) - \eta\norm{\nabla L(\theta)}^2
+  + O(\eta^2),
+\]
+which is smaller than $L(\theta)$ for every small enough $\eta > 0$ unless
+the gradient is zero. Two things must therefore be exactly right: the
+gradient stored in \code{grad} (verified by the gradient checks of every
+layer and loss), and its \emph{shape}: $\theta$ and $\nabla_\theta L$ are the
+same kind of object, element by element.
+
+\subsection{Design}
+\label{sec:parameter-design}
+
+\paragraph{Fixed shape, no broadcasting.} The shape is fixed at construction,
+and both setters require exactly that shape. The classic bug this catches is
+a bias gradient without the sum over the batch. In a dense layer,
+$Z = XW + \mathbf{1}b^\top$ for a batch of $N$ rows, so
+\[
+  \frac{\partial L}{\partial b_j} = \sum_{n=1}^{N} \frac{\partial L}{\partial Z_{nj}},
+  \qquad \nabla_b L = G^\top\mathbf{1} \quad (\text{shape } (n_{\text{out}},)),
+\]
+whereas the upstream gradient $G$ has shape $(N, n_{\text{out}})$. If $G$
+were stored as the bias gradient, the NumPy update $b - \eta G$ would
+broadcast to an $(N, n_{\text{out}})$ matrix: the bias would silently stop
+being a vector, and the network would compute something different for every
+batch size. \code{Parameter} raises \code{ValueError} instead, naming the
+parameter and both shapes. Arrays of shape $(1, n)$ or $(n, 1)$ for a
+parameter of shape $(n,)$ are rejected too, although NumPy could broadcast
+them.
+
+\paragraph{Owned, read-only copies.} The constructor and both setters store
+a private float64 C-ordered copy, so later changes to the caller's array do
+not reach the parameter. The stored arrays are read-only (NumPy's
+\code{writeable} flag). Reading needs no copy, and every in-place update
+fails loudly:
+\begin{itemize}
+  \item \code{p.value[0, 0] = 1}, \code{p.grad *= 2} and
+        \code{np.add(p.value, 1, out=p.value)} raise \code{ValueError};
+  \item \code{p.value -= step} raises as well. Python evaluates it as
+        \code{tmp = p.value; tmp -= step; p.value = tmp}, and the in-place
+        subtraction on the read-only array fails before the setter is
+        reached.
+\end{itemize}
+The only way to change a parameter is assignment,
+\code{p.value = p.value - lr * p.grad}, which creates a new array and passes
+through the shape check. This also implements the project rule that no
+method modifies arrays in place.
+
+\paragraph{\texttt{grad is None}.} Before the first backward pass there is no
+gradient. \code{None} (rather than zeros) makes this state visible: an
+optimizer that is asked to update a parameter without a gradient can raise
+instead of performing a zero step. Assigning \code{None} clears a gradient.
+
+\paragraph{Identity.} Parameters are compared and hashed by identity (the
+default for Python objects), not by value. An optimizer with momentum keeps a
+velocity per parameter in a dictionary keyed by the \code{Parameter}
+objects; two parameters with equal values must still be different keys, and
+the key must not change when the value does.
+
+\paragraph{Small details.} The name must be a non-empty string (it appears
+in error messages and will become the key when weights are saved); a 0-d
+parameter is allowed and accepts Python scalars; NaN and $\pm\infty$ are
+allowed, so that a diverging training run is visible rather than hidden;
+\code{__slots__} turns a typo such as \code{p.gard = g} into an
+\code{AttributeError} instead of a new, silently ignored attribute;
+\code{repr} shows the name, the shape and whether a gradient is set.
+
+\subsection{Tests}
+\label{sec:parameter-tests}
+
+The tests are in \code{tests/test_parameter.py}.
+
+% Ragged right: long test names break after "_" without stretching the lines.
+\begingroup
+\raggedright
+\begin{enumerate}
+  \item \emph{Construction:} ten kinds of input (0-d to 3-d, integers,
+        booleans, float32, Fortran-ordered, non-contiguous) give read-only
+        C-ordered float64 copies; empty, non-real and ragged values and
+        invalid names are rejected:
+        \code{test_value_is_a_read_only_c_ordered_float64_copy},
+        \code{test_empty_values_are_rejected}.
+  \item \emph{Setters:} copies even of float64 arrays, ten wrong shapes for
+        both setters (including broadcastable ones), the bias gradient
+        without the batch sum, \code{TypeError} for non-real data, failed sets
+        that leave the old array in place, resetting \code{grad} to
+        \code{None}:
+        \code{test_setter_requires_exactly_the_original_shape_even_if_broadcastable},
+        \code{test_bias_gradient_without_the_batch_sum_is_rejected},
+        \code{test_a_failed_set_leaves_the_old_array_in_place}.
+  \item \emph{Read-only storage:} six in-place operations raise and change
+        nothing, \code{p.value -= step} raises, a gradient step by
+        assignment works, reading does not copy:
+        \code{test_in_place_updates_raise},
+        \code{test_augmented_assignment_on_the_property_raises_instead_of_updating_in_place}.
+  \item \emph{Identity and details:} dictionary keys by identity that survive
+        a change of value, read-only \code{name} and \code{shape}, typos
+        raising \code{AttributeError}, \code{repr}:
+        \code{test_parameters_compare_and_hash_by_identity}.
+\end{enumerate}
+\endgroup
+
+\paragraph{Mutation testing.} 18 bugs were injected: no copy, writable
+storage, Fortran order kept, missing validations, a gradient that starts as
+zeros, a shape check by size or by broadcasting, \code{None} not accepted,
+a value setter that clears the gradient, a getter that copies, no
+\code{__slots__}, value-based equality, and others. 17 make a test fail. The
+remaining one drops the float64 conversion in the internal copy, which is
+equivalent because the data are already float64 at that point.
