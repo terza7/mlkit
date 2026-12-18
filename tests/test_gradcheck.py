@@ -9,9 +9,11 @@ import numpy as np
 import pytest
 
 from gradcheck import (
-    check_activation_gradient, check_loss_gradient, numerical_gradient, relative_error,
+    check_activation_gradient, check_loss_gradient, check_parameter_gradient, numerical_gradient,
+    relative_error,
 )
 from mlkit.losses import MSE, Loss
+from mlkit.parameter import Parameter
 from mlkit.neural_network.activations import Activation, Tanh
 
 
@@ -408,3 +410,54 @@ def test_check_loss_gradient_does_not_modify_its_arguments():
     check_loss_gradient(MSE(), y_true, y_pred)
     np.testing.assert_array_equal(y_true, originals[0])
     np.testing.assert_array_equal(y_pred, originals[1])
+
+
+def _quadratic_setup():
+    """L(w) = sum((A w - y)^2) with gradient 2 A^T (A w - y)."""
+    rng = np.random.default_rng(0)
+    A, y = rng.normal(size=(5, 3)), rng.normal(size=5)
+    parameter = Parameter(rng.normal(size=3), "w")
+    loss = lambda: np.sum((A @ parameter.value - y) ** 2)
+    parameter.grad = 2 * A.T @ (A @ parameter.value - y)
+    return parameter, loss
+
+
+def test_check_parameter_gradient_passes_for_a_correct_gradient_and_restores_the_value():
+    parameter, loss = _quadratic_setup()
+    original = parameter.value
+    assert check_parameter_gradient(loss, parameter) < 1e-8
+    np.testing.assert_array_equal(parameter.value, original)
+
+
+def test_check_parameter_gradient_detects_a_wrong_gradient():
+    parameter, loss = _quadratic_setup()
+    parameter.grad = parameter.grad / 2
+    assert check_parameter_gradient(loss, parameter) > 0.3
+
+
+def test_check_parameter_gradient_requires_a_gradient():
+    parameter = Parameter([1.0, 2.0], "w")
+    with pytest.raises(ValueError, match="w.grad is None"):
+        check_parameter_gradient(lambda: 0.0, parameter)
+
+
+def test_check_parameter_gradient_restores_the_value_when_the_function_raises():
+    parameter, _ = _quadratic_setup()
+    original = parameter.value
+
+    def failing():
+        raise ZeroDivisionError
+
+    with pytest.raises(ZeroDivisionError):
+        check_parameter_gradient(failing, parameter)
+    np.testing.assert_array_equal(parameter.value, original)
+
+
+def test_check_parameter_gradient_perturbs_each_element_by_epsilon():
+    parameter = Parameter(np.zeros((2, 2)), "w")
+    parameter.grad = np.zeros((2, 2))
+    seen = []
+    check_parameter_gradient(lambda: seen.append(parameter.value.copy()) or 0.0, parameter, epsilon=0.25)
+    assert len(seen) == 8
+    for value in seen:
+        assert np.count_nonzero(value) == 1 and np.abs(value).sum() == 0.25

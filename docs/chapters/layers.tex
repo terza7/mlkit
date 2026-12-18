@@ -1,0 +1,198 @@
+% Documents src/mlkit/neural_network/layers.py.
+\section{The dense layer (\texttt{neural\_network/layers.py})}
+\label{sec:dense}
+
+\subsection{Idea of the file}
+
+A multilayer perceptron alternates \emph{affine} maps, which hold all the
+trainable parameters, with activations (Section~\ref{sec:activations}). The
+affine map is the \emph{dense} (fully connected) layer
+\begin{equation}
+  \label{eq:dense-forward}
+  Z = X W + \mathbf{1} b^\top,
+  \qquad
+  Z_{nj} = \sum_{i=1}^{d_{\text{in}}} X_{ni} W_{ij} + b_j,
+\end{equation}
+for a batch $X \in \R^{N\times d_{\text{in}}}$ (one sample per row), weights
+$W \in \R^{d_{\text{in}}\times d_{\text{out}}}$ and a bias
+$b \in \R^{d_{\text{out}}}$ added to every row ($\mathbf{1}$ is the vector of
+$N$ ones). Every output unit $j$ is connected to every input $i$ through the
+weight $W_{ij}$, hence ``fully connected''. The class \code{Dense} in
+\code{src/mlkit/neural_network/layers.py} implements it; it has no built-in
+activation, so a network is written as
+\texttt{[Dense(4, 8, ...), ReLU(), Dense(8, 3, ...), Softmax()]}.
+
+\paragraph{Row-major batches.} With samples as rows, the weight matrix has
+shape $(d_{\text{in}}, d_{\text{out}})$ and the forward pass is the single
+matrix product $XW$, computed by BLAS for the whole batch. (The column
+convention $z = Wx$ of many textbooks is the transpose of the same thing.)
+
+\subsection{Backward pass}
+\label{sec:dense-backward}
+
+Let $G = \partial L/\partial Z$ be the upstream gradient, of the shape
+$N\times d_{\text{out}}$ of $Z$. Every derivative follows from the chain rule
+applied to~\eqref{eq:dense-forward}, using
+\[
+  \frac{\partial Z_{nj}}{\partial W_{ik}} = X_{ni}\,\delta_{jk},
+  \qquad
+  \frac{\partial Z_{nj}}{\partial b_k} = \delta_{jk},
+  \qquad
+  \frac{\partial Z_{nj}}{\partial X_{mi}} = \delta_{nm} W_{ij}.
+\]
+
+\paragraph{Weights.}
+\[
+  \frac{\partial L}{\partial W_{ik}}
+  = \sum_{n,j} G_{nj}\,\frac{\partial Z_{nj}}{\partial W_{ik}}
+  = \sum_{n} X_{ni} G_{nk} = (X^\top G)_{ik},
+  \qquad
+  \nabla_W L = X^\top G .
+\]
+Shapes: $(d_{\text{in}}\times N)(N\times d_{\text{out}}) = d_{\text{in}}\times
+d_{\text{out}}$, the shape of $W$. Equivalently,
+$\nabla_W L = \sum_n x_n g_n^\top$ is the sum over the samples of the outer
+products of the sample's input $x_n$ and its upstream gradient $g_n$.
+
+\paragraph{Bias.}
+\[
+  \frac{\partial L}{\partial b_k} = \sum_{n,j} G_{nj}\,\delta_{jk}
+  = \sum_n G_{nk},
+  \qquad
+  \nabla_b L = G^\top \mathbf{1},
+\]
+the column sums of $G$, a vector of length $d_{\text{out}}$. The bias is added
+to every row, so it receives the gradient of every row. Storing $G$ itself
+(shape $N\times d_{\text{out}}$) is the classic bug that \code{Parameter}
+rejects (Section~\ref{sec:parameter-design}).
+
+\paragraph{Input.}
+\[
+  \frac{\partial L}{\partial X_{mi}}
+  = \sum_{n,j} G_{nj}\,\delta_{nm} W_{ij}
+  = \sum_j G_{mj} W_{ij} = (G W^\top)_{mi},
+  \qquad
+  \nabla_X L = G W^\top,
+\]
+of shape $(N\times d_{\text{out}})(d_{\text{out}}\times d_{\text{in}}) =
+N\times d_{\text{in}}$, the shape of $X$. It is returned by \code{backward} and
+becomes the upstream gradient of the previous layer.
+
+\paragraph{Batch sums, not means.} $\nabla_W L$ and $\nabla_b L$ are sums over
+the batch. The factor $1/N$ (or $1/M$) of the mean loss is already contained
+in $G$ (Section~\ref{sec:loss-conventions}), so the result is the gradient of
+the mean loss. Dividing again in the layer would scale the gradients by the
+batch size twice; the tests check that duplicating a batch doubles the
+parameter gradients.
+
+\paragraph{Cost.} Each of the three matrix products costs
+$N d_{\text{in}} d_{\text{out}}$ multiply-adds: one in the forward pass
+($XW$) and two in the backward pass ($X^\top G$ and $G W^\top$), so a
+backward pass costs about twice as much as a forward pass.
+
+\subsection{Implementation}
+\label{sec:dense-implementation}
+
+\paragraph{Construction.} The signature is
+\begin{center}
+  \texttt{Dense(input\_dim, output\_dim, *, random\_generator,}\\
+  \texttt{weight\_initializer=None, bias\_initializer=None)}.
+\end{center}
+\begin{itemize}
+  \item The sizes are checked with \code{positive_int}
+        (\code{TypeError} for floats such as \code{3.0}, booleans and strings;
+        \code{ValueError} for $0$ and negative values).
+  \item \code{random_generator} is required and keyword-only, and must be an
+        \code{np.random.Generator}; it is checked by the layer itself, even if
+        custom initializers would ignore it.
+  \item An initializer is any callable \code{f(shape, generator)}, e.g.\ an
+        object from Section~\ref{sec:initializers}. The defaults are
+        \code{GlorotUniform} for the weights and \code{Zeros} for the bias.
+        Initializers produce 2-D arrays, so the bias initializer is called
+        with the shape $(1, d_{\text{out}})$ and its result is flattened to
+        $(d_{\text{out}},)$. The weights are drawn first, then the bias, from
+        the same generator. The result must contain real numbers of exactly
+        the requested shape (\code{TypeError} or \code{ValueError} otherwise).
+  \item The parameters are \code{Parameter} objects named \code{"weights"}
+        and \code{"bias"}. The property \code{parameters} returns the tuple
+        \texttt{(weights, bias)}, the same objects on every access, for the
+        optimizer.
+\end{itemize}
+
+\paragraph{Forward.} The input is converted to float64 and must have shape
+$(N, d_{\text{in}})$; $N = 0$ (an empty batch) is allowed and gives zero
+parameter gradients. The layer caches the input \emph{and the weight array
+used}. Because \code{Parameter} stores read-only arrays and an update assigns
+a new array, caching the reference costs nothing and guarantees that
+\code{backward} computes $G W^\top$ with the weights of the forward pass,
+even if \code{weights.value} has been reassigned in between. The cache is
+written only after all checks have passed, so a failed forward keeps the
+previous one.
+
+\paragraph{Backward.} Before any successful forward it raises
+\code{RuntimeError}. The upstream gradient must have exactly the shape
+$(N, d_{\text{out}})$ of the last output: shapes such as $(d_{\text{out}},)$
+or $(1, d_{\text{out}})$, which NumPy would broadcast, raise
+\code{ValueError}. The parameter gradients are \emph{overwritten}, not
+accumulated: every \code{backward} call stores the gradient of its own
+upstream gradient.
+
+\subsection{Tests}
+\label{sec:dense-tests}
+
+The tests are in \code{tests/test_layers.py}. Gradients with respect to the
+parameters are checked with \code{check_parameter_gradient}
+(\code{tests/gradcheck.py}), which perturbs \code{parameter.value} element by
+element through the setter, recomputes a zero-argument loss and restores the
+value in a \code{finally} block; it is tested in
+\code{tests/test_gradcheck.py}, including the restoring after an exception.
+
+% Ragged right: long test names break after "_" without stretching the lines.
+\begingroup
+\raggedright
+\begin{enumerate}
+  \item \emph{Construction:} default initializers (bit-for-bit
+        \code{GlorotUniform} and zeros), the order of the draws, the 2-D bias
+        shape, names and shapes of the parameters, reproducibility, the
+        global random state, every invalid size, generator and initializer:
+        \code{test_weights_are_drawn_before_the_bias_from_the_same_generator},
+        \code{test_random_generator_is_checked_even_if_the_initializers_ignore_it}.
+  \item \emph{Hand-computed values and closed forms:} a one- and a
+        two-sample example worked out by hand, the matrix formulas for five
+        layer sizes and three batch sizes, the index formulas as explicit
+        loops, and linear regression with MSE against
+        $\frac2M X^\top(XW + b - Y)$:
+        \code{test_backward_hand_example},
+        \code{test_linear_regression_gradient_matches_the_closed_form}.
+  \item \emph{Finite differences} for the input, the weights and the bias,
+        with a random upstream gradient and with a real loss:
+        \code{test_input_gradient_matches_finite_differences},
+        \code{test_parameter_gradients_match_finite_differences}.
+  \item \emph{Properties:} a duplicated batch doubles the parameter
+        gradients, overwriting instead of accumulating, linearity in $G$,
+        an affine forward pass, independent samples, $\nabla_W L$ as a sum of
+        outer products:
+        \code{test_duplicating_the_batch_doubles_the_parameter_gradients},
+        \code{test_gradients_are_overwritten_not_accumulated}.
+  \item \emph{Contract:} shapes and dtypes, empty batches, invalid input and
+        gradient shapes (broadcastable ones included) and types, call order,
+        a failed forward keeping the cache, the weights of the forward pass
+        used in backward, no modified or shared arrays, lists, read-only,
+        non-contiguous and Fortran-ordered inputs, NaN staying in its row,
+        independent instances:
+        \code{test_backward_uses_the_weights_of_the_forward_pass},
+        \code{test_backward_rejects_wrongly_shaped_gradients_even_if_broadcastable}.
+\end{enumerate}
+\endgroup
+
+\paragraph{Mutation testing.} 28 bugs were injected into the layer and into
+\code{positive_int}: $G^\top X$ instead of $X^\top G$, gradients averaged
+instead of summed, the bias gradient summed over the wrong axis,
+$\nabla_X L = G W$ (missing transpose), the current instead of the cached
+weights, accumulating gradients, a missing bias, every missing check, a cache
+written before validation, the bias drawn before the weights, a wrong default
+initializer, and others. Every one makes a test fail. The first version of
+the tests missed one of them (the layer's own generator check, hidden because
+the default initializers check the generator too); the test
+\code{test_random_generator_is_checked_even_if_the_initializers_ignore_it}
+was added for it.

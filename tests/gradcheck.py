@@ -189,6 +189,48 @@ def check_loss_gradient(loss, y_true, y_pred, epsilon=1e-5):
     return relative_error(analytic_grad, numerical_grad)
 
 
+def check_parameter_gradient(scalar_function, parameter, epsilon=1e-5):
+    """Relative error between ``parameter.grad`` and finite differences.
+
+    `scalar_function` takes no arguments: it recomputes the loss from the
+    parameter's *current* value (typically ``lambda: loss.value(y, net(X))``
+    for a network that reads ``parameter.value`` in its forward pass). Each
+    element of ``parameter.value`` is perturbed by assigning a new array
+    (the stored value is read-only), and the original value is restored in a
+    ``finally`` block, also when `scalar_function` raises.
+
+    Compute ``parameter.grad`` (forward and backward) *before* calling this:
+    the gradient is read first and compared afterwards.
+
+    Args:
+        scalar_function (Callable[[], float]): Zero-argument function that
+            returns the loss for the parameter's current value.
+        parameter (Parameter): Parameter whose ``grad`` is checked.
+        epsilon (float, optional): Perturbation size. Default 1e-5.
+
+    Returns:
+        float: `relative_error` between ``parameter.grad`` and the numerical
+        gradient.
+
+    Raises:
+        ValueError: If ``parameter.grad`` is None (backward was not run).
+    """
+    if parameter.grad is None:
+        raise ValueError(f"{parameter.name}.grad is None; run forward and backward first")
+    analytic_grad = parameter.grad
+    original_value = parameter.value
+
+    def loss_at(candidate_value):
+        parameter.value = candidate_value
+        return scalar_function()
+
+    try:
+        numerical_grad = numerical_gradient(loss_at, original_value, epsilon)
+    finally:
+        parameter.value = original_value
+    return relative_error(analytic_grad, numerical_grad)
+
+
 def relative_error(analytic_grad, numerical_grad, floor=1e-12):
     """Scale-independent distance between two gradients.
 

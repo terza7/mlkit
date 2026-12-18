@@ -3,6 +3,7 @@
 * `finite_float`: hyperparameters, checked once in the constructor, so that
   a bad value fails immediately with a clear message instead of producing NaN
   deep inside training.
+* `positive_int`: sizes such as the number of inputs of a layer.
 * `as_float_array`: array arguments (inputs, targets, gradients), converted
   to float64 after rejecting data that are not real numbers.
 """
@@ -48,6 +49,36 @@ def finite_float(value, name):
         raise ValueError(f"{name} must be finite, got an integer too large for a float") from None
     if not np.isfinite(value):
         raise ValueError(f"{name} must be finite, got {value}")
+    return value
+
+
+def positive_int(value, name):
+    """Return `value` as a Python int, or raise if it is not a positive integer.
+
+    Accepted: Python and NumPy integers greater than 0. Rejected:
+
+    * ``bool``: ``True`` is the integer 1 in Python, but never meant as a size;
+    * floats, even whole ones such as ``3.0``: a size computed as a float
+      (e.g. ``n / 2``) usually hides a mistake, so it must be converted
+      explicitly;
+    * strings, ``None`` and other non-integers.
+
+    Args:
+        value (numbers.Integral): Size to check.
+        name (str): Parameter name used in error messages.
+
+    Returns:
+        int: ``int(value)``.
+
+    Raises:
+        TypeError: If `value` is not an integer, or is a bool.
+        ValueError: If `value` is 0 or negative.
+    """
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    value = int(value)
+    if value <= 0:
+        raise ValueError(f"{name} must be positive, got {value}")
     return value
 
 

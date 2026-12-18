@@ -5,7 +5,7 @@ import fractions
 import numpy as np
 import pytest
 
-from mlkit._validation import as_float_array, finite_float
+from mlkit._validation import as_float_array, finite_float, positive_int
 
 
 @pytest.mark.parametrize("value, expected", [
@@ -89,3 +89,23 @@ def test_as_float_array_names_the_argument_in_the_error():
 def test_as_float_array_rejects_ragged_lists_with_value_error():
     with pytest.raises(ValueError):
         as_float_array([[1.0, 2.0], [3.0]])
+
+
+# positive_int ---------------------------------------------------------------
+@pytest.mark.parametrize("value", [1, 7, 10 ** 30, np.int8(3), np.uint64(5), np.int64(2 ** 40)])
+def test_positive_int_accepts_positive_integers_and_returns_a_python_int(value):
+    result = positive_int(value, "units")
+    assert result == int(value) and type(result) is int
+
+
+@pytest.mark.parametrize("value", [0, -1, -(10 ** 30), np.int32(0), np.int64(-5)])
+def test_positive_int_rejects_zero_and_negatives_with_value_error(value):
+    with pytest.raises(ValueError, match="units must be positive"):
+        positive_int(value, "units")
+
+
+@pytest.mark.parametrize("value", [True, False, np.True_, 3.0, np.float64(2.0), 2.5, "3", None, [3], (3,),
+                                   np.array(3), np.array([3]), 3 + 0j, fractions.Fraction(3, 1)])
+def test_positive_int_rejects_non_integers_with_type_error(value):
+    with pytest.raises(TypeError, match="units must be an integer"):
+        positive_int(value, "units")
