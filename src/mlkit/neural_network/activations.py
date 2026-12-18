@@ -90,6 +90,11 @@ class Activation:
 
     _input_shape = None  # shape of the last successful forward input
 
+    #: Trainable parameters: none. Part of the layer protocol, so a
+    #: `Network` can collect parameters from every layer without special
+    #: cases. An immutable tuple, so instances cannot share a mutable list.
+    parameters = ()
+
     def forward(self, input_array, training=False):
         """Compute ``y = f(x)`` and cache what `backward` needs.
 

@@ -1,0 +1,139 @@
+% Documents src/mlkit/neural_network/network.py.
+\section{The network container (\texttt{neural\_network/network.py})}
+\label{sec:network}
+
+\subsection{Idea of the file}
+
+A feed-forward network is the composition $f = f_K\circ\dots\circ f_1$ of its
+layers. The class \code{Network} holds the layers in order and implements
+the two passes of Section~\ref{sec:backprop-sequence}:
+\begin{align*}
+  \text{forward:}\quad & X_0 = X,\quad X_k = f_k(X_{k-1}),\quad k = 1,\dots,K,
+                         \quad\text{returns } X_K;\\
+  \text{backward:}\quad & G_K = \partial L/\partial X_K,\quad
+                          G_{k-1} = \mathrm{backward}_k(G_k),\quad k = K,\dots,1,
+                          \quad\text{returns } G_0 .
+\end{align*}
+Together with a loss, one training step is then
+\begin{verbatim}
+output = network.forward(X, training=True)
+network.backward(loss.gradient(Y, output))       # fills every parameter.grad
+for parameter in network.parameters:
+    parameter.value = parameter.value - learning_rate * parameter.grad
+\end{verbatim}
+The update rule itself belongs to an optimizer (a later step); the network
+only collects the parameters.
+
+\subsection{The layer protocol}
+\label{sec:layer-protocol}
+
+The network does not know about concrete layer types. Every element must
+offer
+\begin{itemize}
+  \item \texttt{forward(X, training=False)}, returning the output;
+  \item \code{backward(G)}, returning the gradient with respect to the input
+        of the last \code{forward} and storing the gradients of its own
+        parameters;
+  \item \code{parameters}, a tuple of \code{Parameter} objects.
+        Activations have none: their base class declares
+        \texttt{parameters = ()}, an immutable empty tuple, so the network
+        needs no special case for them.
+\end{itemize}
+\code{Network} itself follows the protocol, so a network can be used as a
+layer of another network; its parameters and gradients are exactly those of
+the flattened sequence of layers.
+
+\subsection{Design decisions}
+\label{sec:network-design}
+
+\paragraph{Validation at construction.} Errors are cheaper to find when the
+network is built than in the middle of training:
+\begin{itemize}
+  \item \code{layers} must be a list or a tuple. A single layer, a set (no
+        order), a dictionary, a string or a generator raise \code{TypeError}.
+        The sequence is copied into a tuple, so later changes to the
+        caller's list do not change the network, and the network's own
+        sequence cannot be modified in place.
+  \item The network must not be empty (\code{ValueError}).
+  \item Every element must have callable \code{forward} and \code{backward}
+        and a \code{parameters} attribute. A layer \emph{class} instead of an
+        instance (\code{ReLU} instead of \code{ReLU()}) has these as
+        functions and would only fail later, so it is rejected explicitly
+        with a message that names the fix.
+\end{itemize}
+
+\paragraph{No reused layers and no shared parameters.} A layer object that
+appears twice would be called twice in one forward pass. Its second call
+overwrites the cache of the first, so its first backward call would use the
+wrong input, and its parameter gradient would be overwritten instead of
+summed: the gradient of a parameter used at two places is the \emph{sum} of
+the gradients of both uses (the multivariate chain rule), and our layers
+overwrite \code{grad} (Section~\ref{sec:dense-implementation}). Rather than
+compute silently wrong gradients, the network rejects the same layer object
+twice and two layers that share a \code{Parameter} (\code{ValueError}). Two
+equal but distinct layers, e.g.\ two \code{ReLU()} instances, are fine.
+
+\paragraph{Training flag.} \code{training} is an argument of every
+\code{forward} call, not a mode stored in the network (as \code{model.train()}
+in some libraries): the mode in which a forward pass runs is visible at the
+call site, and nothing can be left in the wrong mode. It must be a
+\code{bool} (\code{TypeError} for \code{1}, \code{"yes"}, \code{None}),
+because a truthy non-bool usually means an argument in the wrong position.
+It is checked before any layer runs.
+
+\paragraph{Failed forward passes.} If layer $k$ raises during a forward pass,
+layers $1,\dots,k-1$ already cached the new input while the later layers
+still hold the previous one. A backward pass would combine both and return
+wrong gradients without any error. The network therefore marks every forward
+pass as unfinished until the last layer has returned, and \code{backward}
+raises \code{RuntimeError} unless the most recent forward pass succeeded. An
+invalid \code{training} argument is rejected before any layer runs, so it
+leaves the caches of the previous pass intact and usable.
+
+\paragraph{Errors of the layers} (wrong shapes, non-real data) are not
+caught or translated: the layer's message names the problem precisely.
+
+\subsection{Tests}
+\label{sec:network-tests}
+
+The tests are in \code{tests/test_network.py}. Recording layers (test doubles
+that follow the protocol and log every call) check the order of the calls and
+the arguments passed.
+
+% Ragged right: long test names break after "_" without stretching the lines.
+\begingroup
+\raggedright
+\begin{enumerate}
+  \item \emph{Construction:} tuples of the layers in order, independence from
+        the caller's list, every rejected container and element, reused
+        layers and shared parameters, \code{repr}:
+        \code{test_elements_must_follow_the_layer_protocol},
+        \code{test_shared_parameters_are_rejected}.
+  \item \emph{Parameters:} every activation has an empty tuple; the
+        network's parameters are the live objects in layer order.
+  \item \emph{Passes:} bit-for-bit equality with the layers applied by hand,
+        call order forward and backward, a hand-computed example through
+        \code{Dense}--\code{ReLU}--\code{Dense}, shapes, unmodified arguments:
+        \code{test_layers_are_called_forward_in_order_and_backward_in_reverse},
+        \code{test_hand_example_through_dense_relu_dense}.
+  \item \emph{Call order and failures:} backward before forward, after a
+        failed forward (in the first and in a middle layer) and after a
+        successful one again; the training flag reaches every layer and must
+        be a bool:
+        \code{test_backward_after_a_failed_forward_raises_even_if_an_earlier_one_succeeded}.
+  \item \emph{End to end:} nested networks equal the flattened network;
+        finite differences for the layers and for the network used as a
+        single layer; gradient descent fits $\sin x$ with a 1--16--1 tanh
+        network (the loss falls below $0.01$) and a softmax classifier
+        separates three clusters perfectly:
+        \code{test_gradient_descent_fits_a_small_regression_problem}.
+\end{enumerate}
+\endgroup
+
+\paragraph{Mutation testing.} 23 bugs were injected into the container and
+into the \code{parameters} of the activations: backward in forward order, the training
+flag not passed or always true, the forward pass marked as successful too
+early or never reset, every missing validation, parameters in reverse order
+or as a list, the first layer skipped in backward, and others. 22 make a test
+fail. The remaining one builds the stored tuple by concatenating an empty
+tuple to it, which gives an equal tuple and is therefore equivalent.
