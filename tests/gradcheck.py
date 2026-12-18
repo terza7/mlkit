@@ -231,6 +231,60 @@ def check_parameter_gradient(scalar_function, parameter, epsilon=1e-5):
     return relative_error(analytic_grad, numerical_grad)
 
 
+def check_network_gradients(layers, loss, inputs, targets, epsilon=1e-5):
+    """Check every gradient of a whole network against finite differences.
+
+    The network is the sequence `layers` applied in order (each with
+    ``forward``/``backward``; layers with trainable parameters expose them as
+    ``parameters``). The function
+
+    1. runs ``forward`` through all layers, ``loss.gradient`` and ``backward``
+       through the layers in reverse order, which stores every
+       ``parameter.grad`` and gives ``dL/dX``;
+    2. compares ``dL/dX`` with the numerical gradient of
+       ``X -> loss.value(targets, network(X))``;
+    3. compares every ``parameter.grad`` with the numerical gradient of the
+       loss with respect to that parameter (`check_parameter_gradient`,
+       which restores every value).
+
+    This checks the composition: the chain rule across layers, the shapes
+    passed between them and the averaging convention (a layer that also
+    divides by the batch size is caught).
+
+    Args:
+        layers (Sequence): Layers in forward order.
+        loss (Loss): Loss with ``value`` and ``gradient``.
+        inputs (array_like): Batch ``X``.
+        targets (array_like): Targets passed unchanged to the loss.
+        epsilon (float, optional): Perturbation size. Default 1e-5.
+
+    Returns:
+        dict[str, float]: Relative errors keyed ``"input"`` and
+        ``"<layer index>.<parameter name>"``, e.g. ``"0.weights"``.
+    """
+    inputs = np.array(inputs, dtype=np.float64)
+
+    def network_loss(network_inputs):
+        output = network_inputs
+        for layer in layers:
+            output = layer.forward(output)
+        return loss.value(targets, output)
+
+    output = inputs.copy()
+    for layer in layers:
+        output = layer.forward(output)
+    gradient = loss.gradient(targets, output)
+    for layer in reversed(layers):
+        gradient = layer.backward(gradient)
+
+    errors = {"input": relative_error(gradient, numerical_gradient(network_loss, inputs, epsilon))}
+    for index, layer in enumerate(layers):
+        for parameter in getattr(layer, "parameters", ()):
+            errors[f"{index}.{parameter.name}"] = check_parameter_gradient(
+                lambda: network_loss(inputs), parameter, epsilon)
+    return errors
+
+
 def relative_error(analytic_grad, numerical_grad, floor=1e-12):
     """Scale-independent distance between two gradients.
 

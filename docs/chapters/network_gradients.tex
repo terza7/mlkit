@@ -1,0 +1,160 @@
+% Documents check_network_gradients (tests/gradcheck.py) and tests/test_network_gradients.py.
+\section{Gradient checks of whole networks}
+\label{sec:network-gradients}
+
+\subsection{Idea}
+
+Every activation, loss and layer has been checked on its own. A network
+composes them, and the composition can be wrong even if every part is right:
+a layer can pass a gradient of the wrong shape to its predecessor, backward
+can run through the layers in the wrong order, or a layer can divide by the
+batch size although the loss already did. The helper
+\code{check_network_gradients(layers, loss, inputs, targets)} in
+\code{tests/gradcheck.py} therefore checks \emph{every} gradient of a whole
+network against finite differences, and \code{tests/test_network_gradients.py}
+applies it to six architectures that together use every activation, the
+three kinds of losses and both kinds of initialization.
+
+\subsection{Backpropagation through a sequence of layers}
+\label{sec:backprop-sequence}
+
+Let the network be the composition $f = f_K \circ \dots \circ f_1$ of layers,
+with $X_0 = X$, $X_k = f_k(X_{k-1})$ and the loss $L = \ell(Y, X_K)$. Write
+$G_k = \partial L/\partial X_k$. The loss provides $G_K =
+\partial\ell/\partial X_K$, and the chain rule~\eqref{eq:activation-chain-rule}
+applied to one layer,
+\[
+  (G_{k-1})_j = \sum_i (G_k)_i\,\frac{\partial (X_k)_i}{\partial (X_{k-1})_j},
+\]
+is exactly what \code{backward} of layer $k$ computes from $G_k$. Hence
+\[
+  G_{k-1} = \mathrm{backward}_k(G_k), \qquad k = K, K-1, \dots, 1,
+\]
+and $G_0 = \partial L/\partial X$. A parameter $\theta$ of layer $k$ enters
+$L$ only through $X_k$, so $\partial L/\partial\theta$ needs only $G_k$ and
+the layer's cached input; layer $k$ stores it in \code{theta.grad} during the
+same call. One backward sweep in reverse order thus produces every gradient
+at about twice the cost of the forward pass, instead of the
+$2\cdot(\text{number of parameters})$ forward passes that finite differences
+need.
+
+\paragraph{The helper.} \code{check_network_gradients}
+\begin{enumerate}
+  \item runs \code{forward} through all layers, \code{loss.gradient} and
+        \code{backward} in reverse order;
+  \item compares $G_0$ with the numerical gradient of
+        $X \mapsto \ell(Y, f(X))$ (\code{numerical_gradient});
+  \item compares every \code{parameter.grad} with the numerical gradient of
+        the loss with respect to that parameter
+        (\code{check_parameter_gradient}, which restores the value);
+  \item returns the relative errors keyed \code{"input"} and
+        \texttt{"<layer index>.<parameter name>"}, so a failure names the place.
+\end{enumerate}
+
+\subsection{Closed forms}
+\label{sec:regression-closed-forms}
+
+For one dense layer followed by an output activation and the matching loss,
+the gradient has a closed form that the tests compare with directly. With
+$P$ the network output, $R = P - Y$, $N$ samples and $M$ elements:
+\begin{itemize}
+  \item \emph{linear regression} (\code{Dense} + \code{MSE}): $G_1 = 2R/M$,
+        so $\nabla_W L = \frac2M X^\top R$, $\nabla_b L = \frac2M
+        R^\top\mathbf{1}$ and $\nabla_X L = \frac2M R W^\top$
+        (Section~\ref{sec:dense-backward});
+  \item \emph{logistic regression} (\code{Dense} + \code{Sigmoid} +
+        \code{BinaryCrossentropy}): the sigmoid and the loss together give
+        $(P - Y)/M$ (Section~\ref{sec:crossentropy}), so $\nabla_W L = X^\top
+        (P - Y)/M$;
+  \item \emph{softmax regression} (\code{Dense} + \code{Softmax} +
+        categorical cross-entropy, one-hot or sparse): $(P - Y)/N$, so
+        $\nabla_W L = X^\top (P - Y)/N$.
+\end{itemize}
+
+\subsection{The averaging convention at network level}
+\label{sec:network-averaging}
+
+Because the loss is a mean over samples and nothing else divides by the batch
+size (Section~\ref{sec:loss-conventions}),
+\[
+  \nabla_\theta L(X, Y) = \frac1N \sum_{n=1}^{N} \nabla_\theta L(x_n, y_n):
+\]
+the gradient of a batch is the mean of the single-sample gradients. Two
+consequences are tested for every architecture: this identity itself, and
+that duplicating the batch, $[X; X]$, leaves every parameter gradient
+unchanged (the mean is the same). A layer that divided its gradients by $N$
+once more would break both.
+
+\paragraph{First-order decrease.} By Section~\ref{sec:gradient-step}, a step
+$\theta \gets \theta - \eta\nabla L$ applied to all parameters changes the
+loss by $-\eta\sum_\theta\norm{\nabla_\theta L}^2 + O(\eta^2)$. The tests take
+$\eta = 10^{-5}$ and require the observed decrease to agree with
+$\eta\sum\norm{\nabla_\theta L}^2$ to $1\,\%$, a check that involves all
+gradients at once and their correct scale.
+
+\subsection{Precision limit: vanishing gradients}
+\label{sec:vanishing-precision}
+
+For the network of six sigmoid layers the tolerance is $10^{-6}$ instead of
+$10^{-7}$. The sigmoid derivative is at most $\frac14$
+(Section~\ref{sec:sigmoid-tanh}), so the gradient shrinks by up to a factor
+$4$ per layer on its way back: the first-layer bias gradient is about
+$10^{-4}$ to $10^{-5}$ in norm, while the last layer's is about $0.1$ (the
+\emph{vanishing gradient} problem, which the tests also demonstrate). The
+rounding error of a central difference is about
+$\unitroundoff |L|/\eps \approx 10^{-16}/10^{-5} = 10^{-11}$ per element
+(Section~\ref{sec:choice-of-epsilon}), independent of the size of the
+gradient, so for gradient entries of order $10^{-5}$ it amounts to a relative
+error of a few times $10^{-7}$. This is the precision limit of the numerical
+estimate, not an error of the analytic gradient.
+
+\subsection{Tests}
+\label{sec:network-gradients-tests}
+
+The architectures (every dense layer has a random, non-zero bias):
+\begin{enumerate}
+  \item \code{Dense}--\code{Tanh}--\code{Dense}--\code{Softmax} with
+        categorical cross-entropy and soft targets;
+  \item four He-initialized dense layers with \code{ReLU}, and MSE;
+  \item six dense layers each followed by \code{Sigmoid}, with binary
+        cross-entropy;
+  \item \code{GELU}, \code{Swish} and \code{Softmax} with sparse categorical
+        cross-entropy;
+  \item \code{SELU} (LeCun-normal weights), \code{ELU(0.7)},
+        \code{LeakyReLU(0.2)} and \code{Linear} with \code{Huber(0.5)} and
+        targets large enough that both Huber pieces occur;
+  \item a small \code{Softplus} regression network with MSE.
+\end{enumerate}
+
+% Ragged right: long test names break after "_" without stretching the lines.
+\begingroup
+\raggedright
+\begin{enumerate}
+  \item \emph{Finite differences:} every architecture with three seeds; all
+        parameters and the input are checked; all values are restored; a
+        small step decreases the loss, by the first-order amount:
+        \code{test_every_gradient_of_the_network_matches_finite_differences},
+        \code{test_gradient_step_decrease_matches_the_first_order_prediction}.
+  \item \emph{Closed forms} of linear, logistic and softmax regression
+        (one-hot and sparse): \code{test_softmax_regression_gradient_closed_form}.
+  \item \emph{Averaging:} duplicated batches and the mean of single-sample
+        gradients, for every architecture:
+        \code{test_batch_gradient_is_the_mean_of_single_sample_gradients}.
+  \item \emph{Localization of bugs:} a dense layer that also averages, one
+        without a bias gradient and one with a wrong input gradient are each
+        detected exactly at the affected keys; a wrong activation derivative
+        breaks the gradients of everything \emph{before} it (the input and
+        the first layer) but not of the layer after it, as the chain rule
+        predicts: \code{test_a_broken_dense_layer_is_detected_exactly_where_it_is_wrong},
+        \code{test_a_wrong_activation_derivative_breaks_everything_before_it}.
+  \item \emph{Vanishing gradients} in the sigmoid network:
+        \code{test_gradients_vanish_through_a_deep_sigmoid_network}.
+\end{enumerate}
+\endgroup
+
+\paragraph{Mutation testing.} Seven bugs were injected into the helpers: the
+input gradient not compared, parameters skipped, only the last layer checked,
+keys without the layer index, values not restored, a wrong gradient read for
+the comparison, and negating both gradients. Six make a test fail; the last
+one is equivalent, because the relative error does not change when both
+arguments are negated.
