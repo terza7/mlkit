@@ -1,0 +1,16 @@
+% Shared notation for all chapters. Define a symbol here once, use it everywhere.
+
+\newtheorem{proposition}{Proposition}
+
+% Code identifiers and file names: typewriter font, printed verbatim, so
+% underscores are written raw (\code{numerical_gradient}). Long names may
+% break after _ / or . instead of running into the margin. Do not use \code
+% in headings (TOC and PDF bookmarks); write \texttt{numerical\_gradient} there.
+\DeclareUrlCommand\code{\urlstyle{tt}\def\UrlBreaks{\do\_\do/\do.}}
+\newcommand{\pkg}[1]{\textsf{#1}}
+
+% Norms and common symbols.
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\eps}{\varepsilon}
+\newcommand{\unitroundoff}{u}

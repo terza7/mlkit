@@ -1,0 +1,269 @@
+% Documents tests/gradcheck.py.
+\section{Gradient checking (\texttt{tests/gradcheck.py})}
+\label{sec:gradient-checking}
+
+\subsection{Idea of the file}
+
+Every model in \pkg{mlkit} is trained with gradients that are derived by hand:
+the derivative of every activation, every loss and every layer is written in
+the code explicitly. A wrong sign or a missing factor of $2$ does not crash the
+program; the network still ``learns something'', only worse, and the bug can
+stay hidden for a long time.
+
+The file \code{tests/gradcheck.py} provides an \emph{independent referee}. It
+estimates a gradient from function \emph{values} alone, without any
+derivation, and measures how far an analytic gradient is from that estimate.
+It contains two public functions:
+\begin{itemize}
+  \item \code{numerical_gradient(f, x, epsilon)}: finite-difference estimate
+        of $\nabla f(x)$ (Section~\ref{sec:numerical-gradient});
+  \item \code{relative_error(a, n, floor)}: a scale-independent distance
+        between two gradients (Section~\ref{sec:relative-error}).
+\end{itemize}
+The file lives in \code{tests/}, not in \code{src/mlkit/}: it is a testing
+tool and is not shipped with the library.
+
+\subsection{Central differences in one variable}
+\label{sec:central-difference}
+
+Let $f:\R\to\R$ be three times continuously differentiable. Taylor's theorem
+around $x$ gives
+\begin{align*}
+  f(x+\eps) &= f(x) + \eps f'(x) + \frac{\eps^2}{2} f''(x)
+               + \frac{\eps^3}{6} f'''(x) + O(\eps^4),\\
+  f(x-\eps) &= f(x) - \eps f'(x) + \frac{\eps^2}{2} f''(x)
+               - \frac{\eps^3}{6} f'''(x) + O(\eps^4).
+\end{align*}
+Subtracting the second line from the first, the terms with $f(x)$ and
+$f''(x)$ cancel (and so does the $\eps^4$ term, which is even):
+\[
+  f(x+\eps) - f(x-\eps) = 2\eps f'(x) + \frac{\eps^3}{3} f'''(x) + O(\eps^5).
+\]
+Dividing by $2\eps$ yields the \emph{central difference}
+\begin{equation}
+  \label{eq:central-difference}
+  D_\eps f(x) := \frac{f(x+\eps) - f(x-\eps)}{2\eps}
+  = f'(x) + \frac{\eps^2}{6} f'''(x) + O(\eps^4).
+\end{equation}
+Its \emph{truncation error} is $O(\eps^2)$. For comparison, the forward
+difference $\bigl(f(x+\eps) - f(x)\bigr)/\eps = f'(x) + \frac{\eps}{2}f''(x)
++ O(\eps^2)$ is only first order: for $\eps = 10^{-5}$ the two errors are of
+order $10^{-10}$ and $10^{-5}$ respectively.
+
+\paragraph{Exact example.} For $f(x) = x^3$ we have $f''' = 6$ and all higher
+derivatives vanish, so \eqref{eq:central-difference} is exact:
+\[
+  \frac{(x+\eps)^3 - (x-\eps)^3}{2\eps}
+  = \frac{6x^2\eps + 2\eps^3}{2\eps} = 3x^2 + \eps^2 .
+\]
+The error is exactly $\eps^2$, which the tests check numerically.
+
+\subsection{Rounding error and the choice of \texorpdfstring{$\eps$}{epsilon}}
+\label{sec:choice-of-epsilon}
+
+Equation~\eqref{eq:central-difference} suggests making $\eps$ as small as
+possible, but in floating point that fails. Every computed value
+$\hat f(y)$ carries a relative rounding error of about the unit roundoff
+$\unitroundoff = 2^{-53} \approx 1.1\cdot 10^{-16}$ (float64), that is
+$|\hat f(y) - f(y)| \lesssim \unitroundoff\,|f(y)|$. The numerator of
+$D_\eps f$ subtracts two nearly equal numbers, so these absolute errors
+survive the subtraction (up to $2\unitroundoff|f|$) and are then divided by
+$2\eps$. Writing $M_0 \approx |f(x)|$ and $M_3 \approx |f'''(x)|$, the total
+error is bounded by
+\[
+  E(\eps) \approx
+  \underbrace{\frac{\eps^2}{6} M_3}_{\text{truncation}}
+  + \underbrace{\frac{\unitroundoff M_0}{\eps}}_{\text{rounding}} .
+\]
+The first term grows and the second shrinks with $\eps$. Setting
+$E'(\eps) = 0$:
+\[
+  \frac{\eps}{3} M_3 - \frac{\unitroundoff M_0}{\eps^2} = 0
+  \quad\Longrightarrow\quad
+  \eps^\ast = \left(\frac{3\,\unitroundoff M_0}{M_3}\right)^{1/3}.
+\]
+For $M_0 \approx M_3 \approx 1$ this gives
+$\eps^\ast \approx (3.3\cdot10^{-16})^{1/3} \approx 7\cdot 10^{-6}$, of the
+order $\unitroundoff^{1/3}$, and the minimal error
+$E(\eps^\ast) \approx 2\cdot10^{-11}$, of the order $\unitroundoff^{2/3}$.
+The default $\eps = 10^{-5}$ lies at this optimum. Much smaller steps are
+worse: for $\eps = 10^{-12}$ the rounding term alone is about $10^{-4}$.
+
+\subsection{\texttt{numerical\_gradient}}
+\label{sec:numerical-gradient}
+
+\paragraph{Definition.} Let $f:\R^n\to\R$ (the input may be an array of any
+shape; it is viewed as a vector of its $n$ elements) and let $e_i$ be the
+$i$-th unit vector. The function returns, for every $i$,
+\[
+  g_i = \frac{f(x + \eps e_i) - f(x - \eps e_i)}{2\eps}
+  = \frac{\partial f}{\partial x_i}(x) + O(\eps^2),
+\]
+which is \eqref{eq:central-difference} applied to the one-variable function
+$t \mapsto f(x + t e_i)$. It costs $2n$ evaluations of $f$.
+
+\paragraph{Why one element at a time.} Perturbing all elements at once,
+i.e.\ using $\mathbf{1} = (1,\dots,1)$ instead of $e_i$, gives
+\[
+  \frac{f(x + \eps\mathbf{1}) - f(x - \eps\mathbf{1})}{2\eps}
+  \approx \nabla f(x)^{\top}\mathbf{1} = \sum_i \frac{\partial f}{\partial x_i},
+\]
+a single directional derivative instead of the gradient. For
+$f(x) = \sum_i x_i^2$ at $x = (1, 2, 3)$ it returns $12$ instead of
+$(2, 4, 6)$. Iterating over a 2-D array with \code{enumerate} makes the same
+mistake row by row: at $\bigl(\begin{smallmatrix}1&2\\3&4\end{smallmatrix}\bigr)$
+it returns $\bigl(\begin{smallmatrix}6&6\\14&14\end{smallmatrix}\bigr)$
+instead of $\bigl(\begin{smallmatrix}2&4\\6&8\end{smallmatrix}\bigr)$. The
+implementation therefore visits every multi-index with \code{np.ndindex}.
+
+\paragraph{Algorithm.}
+\begin{enumerate}
+  \item Validate $\eps$: it must be positive and finite.
+  \item Copy the input into a private float64 array $p$.
+  \item For every index $i$: remember $p_i$; set $p_i \gets p_i + \eps$ and
+        evaluate $f_+$; set $p_i \gets p_i - \eps$ (from the original value)
+        and evaluate $f_-$; restore $p_i$; store $g_i = (f_+ - f_-)/(2\eps)$.
+  \item Return $g$, a new float64 array with the shape of the input.
+\end{enumerate}
+
+\paragraph{Implementation details.}
+\begin{itemize}
+  \item \emph{float64 copy.} Copying protects the caller's array. Converting
+        matters too: in an integer array $1 + 10^{-5}$ is truncated to $1$
+        and $1 - 10^{-5}$ to $0$, so for $f = \sum x_i^2$ at $x = (1,2,3)$
+        one would get $(14 - 13)/(2\cdot 10^{-5}) = 50000$ instead of $2$.
+  \item \emph{Restoring.} Without restoring, the evaluation for element $i$
+        would see all previous elements shifted by $-\eps$, i.e.\ it would
+        no longer differ from $x$ in one element only.
+  \item \emph{Read-only view.} $f$ receives a read-only view of $p$. A
+        function that modifies its argument in place (forbidden by the
+        project conventions) raises an error instead of silently corrupting
+        all later evaluations. The view's contents change between calls, so
+        $f$ must not keep a reference to it.
+  \item \emph{Scalar check.} $f$ must return a single number. An array of
+        shape $(1,)$ is rejected as well: accepting it would hide a
+        forgotten \code{np.sum} or \code{np.mean}.
+  \item \emph{Absolute step.} The same $\eps$ is used for every element. The
+        analysis of Section~\ref{sec:choice-of-epsilon} assumes inputs of
+        order $1$, which holds in all \pkg{mlkit} tests.
+  \item \emph{Smoothness.} The derivation requires $f\in C^3$ near $x$. At a
+        kink (ReLU at $0$, MAE at a zero residual, hinge at margin $1$) the
+        two evaluation points lie on different sides of the kink and the
+        estimate legitimately disagrees with the analytic sub-gradient, so
+        test points are chosen away from kinks.
+\end{itemize}
+
+\subsection{\texttt{relative\_error}}
+\label{sec:relative-error}
+
+\paragraph{Definition.} For an analytic gradient $a$ and a numerical gradient
+$n$ of the same shape (flattened to vectors, so $\norm{\cdot}$ is the
+Euclidean or Frobenius norm) and a small $\varphi > 0$ (\code{floor},
+default $10^{-12}$):
+\[
+  \operatorname{rel}(a, n) =
+  \frac{\norm{a - n}}{\max\bigl(\norm{a} + \norm{n},\ \varphi\bigr)} .
+\]
+
+\begin{proposition}[Range]
+  $0 \le \operatorname{rel}(a, n) \le 1$. If $\norm{a} + \norm{n} \ge
+  \varphi$, then $\operatorname{rel}(a,n) = 0$ if and only if $a = n$, and
+  $\operatorname{rel}(a,n) = 1$ if and only if $n = -c\,a$ for some
+  $c \ge 0$ or $a = 0 \ne n$ (one gradient is zero or they point in
+  opposite directions).
+\end{proposition}
+\begin{proof}
+  Non-negativity is clear. By the triangle inequality
+  $\norm{a - n} \le \norm{a} + \norm{-n} = \norm{a} + \norm{n}$, and the
+  denominator is at least $\norm{a} + \norm{n}$, so the quotient is at most
+  $1$. The quotient vanishes iff $\norm{a - n} = 0$, i.e.\ $a = n$.
+  Equality in the triangle inequality $\norm{a + (-n)} = \norm{a} + \norm{-n}$
+  holds iff one of the vectors is a non-negative multiple of the other, which
+  gives the stated cases for the value $1$.
+\end{proof}
+
+\begin{proposition}[Symmetry and scale invariance]
+  $\operatorname{rel}(a,n) = \operatorname{rel}(n,a)$, and for every
+  $\lambda > 0$ with $\lambda(\norm{a}+\norm{n}) \ge \varphi$ and
+  $\norm{a}+\norm{n} \ge \varphi$:
+  $\operatorname{rel}(\lambda a, \lambda n) = \operatorname{rel}(a, n)$.
+\end{proposition}
+\begin{proof}
+  $\norm{a-n} = \norm{n-a}$ and the denominator is symmetric. Scaling:
+  $\norm{\lambda a - \lambda n} = \lambda\norm{a-n}$ and
+  $\norm{\lambda a} + \norm{\lambda n} = \lambda(\norm{a}+\norm{n})$; the
+  factor $\lambda$ cancels.
+\end{proof}
+
+Scale invariance is why a single threshold works for gradients of any
+magnitude. Rough guide for float64: below $10^{-7}$ good, around $10^{-5}$
+suspicious, above $10^{-3}$ almost certainly a bug.
+
+\paragraph{Why not an element-wise error.} The quantity
+$\max_i |a_i - n_i| / |a_i|$ divides by zero whenever some $a_i = 0$, which
+is common (dead ReLU units, unused inputs, symmetric points), and a tiny
+absolute difference on a tiny component looks like a huge relative error.
+The norm-based measure compares whole vectors.
+
+\paragraph{The floor.} If both gradients are zero, the plain quotient is
+$0/0$. With the floor it becomes $0/\varphi = 0$. Using
+$\max(\cdot, \varphi)$ instead of adding $\varphi$ to the denominator leaves
+every result with $\norm{a}+\norm{n} \ge \varphi$ exactly unchanged; the
+floor only acts on gradients that are essentially zero. Example: for
+$a = 10^{-14}$ and $n = -10^{-14}$ the value is
+$2\cdot10^{-14}/10^{-12} = 0.02$ instead of $1$.
+
+\paragraph{Shape check.} NumPy would broadcast mismatched shapes, e.g.\
+$(3,)$ against $(3,1)$ into $(3,3)$, and return a meaningless number, so
+different shapes raise \code{ValueError}.
+
+\paragraph{NaN and infinity.} A NaN in either gradient makes the numerator
+NaN. An infinity makes the quotient $\infty/\infty$ or the difference
+$\infty - \infty$, both NaN; the corresponding RuntimeWarning is suppressed
+because the NaN result already says ``not comparable''. Tests must therefore
+assert \code{error < tolerance}, which fails for NaN, and never
+\code{not error > tolerance}, which would pass.
+
+\subsection{Tests}
+\label{sec:gradient-checking-tests}
+
+All tests are in \code{tests/test_gradcheck.py}. \code{numerical_gradient}
+is compared with exact gradients using \code{np.testing.assert_allclose},
+not with \code{relative_error}, so that a bug in one helper cannot hide a
+bug in the other.
+
+% Ragged right: long test names break after "_" without stretching the lines.
+\begingroup
+\raggedright
+\begin{itemize}
+  \item Gradient of known functions ($\sum x^2$, $\sum x^3$, $\sum \sin x$,
+        $\sum e^x$, $(\sum x)^2$, a coupled quadratic form $v^\top M v$) for
+        shapes $()$, $(1,)$, $(5,)$, $(3,4)$, $(2,3,2)$ and three seeds:
+        \code{test_matches_exact_gradient}.
+  \item One element at a time:
+        \code{test_two_dimensional_input_perturbs_single_elements_not_rows},
+        \code{test_each_evaluation_moves_exactly_one_element_by_plus_or_minus_epsilon}
+        (also proves restoring).
+  \item float64 conversion and copying:
+        \code{test_integer_input_is_converted_to_float_before_perturbing},
+        \code{test_result_is_new_float64_array_with_input_shape},
+        \code{test_does_not_modify_the_callers_array},
+        \code{test_function_receives_float64_array_with_input_shape}.
+  \item Read-only argument:
+        \code{test_function_that_modifies_its_argument_raises}.
+  \item Error order (Sections~\ref{sec:central-difference}
+        and~\ref{sec:choice-of-epsilon}):
+        \code{test_truncation_error_of_a_cubic_is_exactly_epsilon_squared},
+        \code{test_error_is_second_order_in_epsilon},
+        \code{test_too_small_epsilon_is_dominated_by_rounding_error}.
+  \item Validation and edge cases: invalid $\eps$, non-scalar results, every
+        kind of scalar, 0-d and empty inputs, NaN propagation.
+  \item \code{relative_error}: known values (zero gradient, orthogonal and
+        opposite vectors), range $[0,1]$, symmetry, scale invariance,
+        flattening, zero components, the floor, shape mismatch, NaN and
+        infinity without warnings.
+  \item Both together:
+        \code{test_correct_analytic_gradient_passes_and_wrong_one_is_caught}
+        (a missing factor $2$ gives an error above $0.1$, a wrong sign gives $1$).
+\end{itemize}
+\endgroup
