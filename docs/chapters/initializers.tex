@@ -1,0 +1,212 @@
+% Documents src/mlkit/neural_network/initializers.py.
+\section{Weight initializers (\texttt{neural\_network/initializers.py})}
+\label{sec:initializers}
+
+\subsection{Idea of the file}
+
+Gradient descent needs a starting point. For a neural network this choice is
+not harmless: with a bad scale the signal vanishes or explodes exponentially
+with the depth before training even starts, and with equal weights the
+network never becomes more than one unit wide. The file
+\code{src/mlkit/neural_network/initializers.py} provides
+\begingroup
+\raggedright
+\begin{itemize}
+  \item \code{Zeros} (for biases);
+  \item \code{RandomNormal} and \code{RandomUniform} with fixed parameters;
+  \item the \emph{variance-scaling} initializers LeCun, He and Glorot, each
+        in a normal and a uniform form (\code{LeCunNormal},
+        \code{LeCunUniform}, \code{HeNormal}, \code{HeUniform},
+        \code{GlorotNormal} and \code{GlorotUniform}), with the aliases
+        \code{XavierNormal} and \code{XavierUniform} (Glorot) and
+        \code{KaimingNormal} and \code{KaimingUniform} (He).
+\end{itemize}
+\endgroup
+An initializer is a callable object: \code{init(shape, random_generator)}
+returns a new float64 array of the 2-D shape $(n_{\text{in}},
+n_{\text{out}})$, the shape of a \code{Dense} weight matrix $W$ in $Z = XW +
+b$. All randomness comes from the \code{np.random.Generator} argument; the
+global NumPy random state is never used, so a seed fully determines the
+weights. The base class \code{Initializer} validates the shape (two positive
+integers; anything else, including booleans and \code{3.0}, is a
+\code{ValueError}) and the generator (\code{TypeError} for an integer seed,
+\code{None} or a legacy \code{RandomState}), calls the hook
+\code{_generate}, and checks that the result has the requested shape.
+
+\subsection{Why not zeros: symmetry}
+\label{sec:symmetry}
+
+If all weights of a hidden layer are equal, every unit of that layer receives
+the same input sum, computes the same output and, in backpropagation, the
+same gradient ($\partial L/\partial W_{ij}$ depends on $j$ only through the
+unit's identical values). After any number of gradient steps the units are
+still identical, so the layer behaves like a single unit. Random weights
+break this symmetry. Biases do not have the problem (the weights already
+differ), so \code{Zeros} is the usual bias initializer.
+
+\subsection{Variance of a layer's output}
+\label{sec:layer-variance}
+
+Consider one unit of a dense layer, $z_j = \sum_{i=1}^{n_{\text{in}}} x_i
+W_{ij}$ (the bias is $0$ at initialization). Assume the weights are
+independent, with mean $0$ and variance $s^2$, and independent of the
+inputs, which have second moment $q = \mathbb{E}[x_i^2]$. Then
+$\mathbb{E}[z_j] = \sum_i \mathbb{E}[x_i]\,\mathbb{E}[W_{ij}] = 0$, and since
+the terms are uncorrelated (zero-mean independent weights),
+\begin{equation}
+  \label{eq:forward-variance}
+  \operatorname{Var}(z_j) = \sum_{i} \mathbb{E}[x_i^2 W_{ij}^2]
+  = \sum_i \mathbb{E}[x_i^2]\,\mathbb{E}[W_{ij}^2]
+  = n_{\text{in}}\, s^2\, q .
+\end{equation}
+Through $L$ layers the factor $n_{\text{in}} s^2$ (times what the activation
+does to the second moment) is applied $L$ times. For a width of $200$ and a
+fixed $s = 0.01$ it is $0.02$, and after $15$ layers the signal is scaled by
+$0.02^{15} \approx 3\cdot10^{-26}$; with $s = 1$ it is $200^{15} \approx
+3\cdot 10^{34}$. Only a factor of exactly $1$ keeps a deep network usable,
+and that requires $s^2$ to depend on $n_{\text{in}}$.
+
+\paragraph{LeCun: linear layers.} If the activation is close to linear
+around $0$ (identity, tanh, or SELU, which is designed for it), the next
+layer's input has $q \approx \operatorname{Var}(z)$, and the factor is $1$
+for
+\[
+  s^2 = \frac{1}{n_{\text{in}}} .
+\]
+
+\paragraph{He: ReLU.} For $z$ symmetric around $0$,
+\[
+  \mathbb{E}\bigl[\max(z, 0)^2\bigr] = \int_0^\infty z^2 p(z)\,dz
+  = \tfrac12 \int_{-\infty}^{\infty} z^2 p(z)\,dz = \tfrac12\operatorname{Var}(z):
+\]
+ReLU halves the second moment. Inserting $q = \frac12\operatorname{Var}(z)$
+into~\eqref{eq:forward-variance}, the factor is
+$\tfrac12 n_{\text{in}} s^2$, which is $1$ for
+\[
+  s^2 = \frac{2}{n_{\text{in}}} .
+\]
+With LeCun weights instead, a ReLU network loses a factor $\frac12$ per
+layer, $2^{-30} \approx 10^{-9}$ after $30$ layers; the tests observe exactly
+this.
+
+\paragraph{Glorot: forward and backward.} Backpropagation through the same
+layer computes a sum over the $n_{\text{out}}$ outputs,
+\[
+  \frac{\partial L}{\partial x_i} = \sum_j W_{ij}\,\frac{\partial L}{\partial z_j},
+  \qquad\text{so}\qquad
+  \operatorname{Var}\Bigl(\frac{\partial L}{\partial x_i}\Bigr)
+  = n_{\text{out}}\, s^2 \operatorname{Var}\Bigl(\frac{\partial L}{\partial z_j}\Bigr)
+\]
+by the same argument, and the gradients keep their scale only if
+$s^2 = 1/n_{\text{out}}$. Both conditions hold at once only
+for square layers. Glorot and Bengio take the compromise
+\[
+  s^2 = \frac{2}{n_{\text{in}} + n_{\text{out}}},
+\]
+the reciprocal of the mean fan. The forward and backward factors are then
+$2n_{\text{in}}/(n_{\text{in}} + n_{\text{out}})$ and
+$2n_{\text{out}}/(n_{\text{in}} + n_{\text{out}})$, which sum to $2$, so
+neither is far from $1$ unless the fans differ greatly. For square layers
+Glorot equals LeCun. It is the usual choice for sigmoid, tanh and softmax
+layers and the default of \code{Dense}.
+
+\subsection{Normal and uniform variants}
+\label{sec:normal-uniform}
+
+Each variance-scaling initializer exists in two forms with the same variance
+$s^2$:
+\begin{itemize}
+  \item \code{...Normal}: $W_{ij} \sim \mathcal{N}(0, s^2)$. The normal
+        distribution is \emph{not} truncated (some libraries redraw values
+        beyond $2s$; \pkg{mlkit} does not, and the tests check that about
+        $4.55\,\%$ of the values lie beyond $2s$).
+  \item \code{...Uniform}: $W_{ij} \sim \mathcal{U}[-a, a)$. Its variance is
+        \[
+          \frac{1}{2a}\int_{-a}^{a} w^2\,dw = \frac{1}{2a}\cdot\frac{2a^3}{3}
+          = \frac{a^2}{3},
+        \]
+        so the variance $s^2$ requires $a = \sqrt{3 s^2}$. Examples:
+        Glorot uniform $a = \sqrt{6/(n_{\text{in}} + n_{\text{out}})}$,
+        He uniform $a = \sqrt{6/n_{\text{in}}}$, LeCun uniform
+        $a = \sqrt{3/n_{\text{in}}}$.
+\end{itemize}
+The two forms differ in their tails: the fourth moment relative to the
+squared variance (the kurtosis) is $3$ for a normal distribution and
+$\mathbb{E}[w^4]/(a^2/3)^2 = (a^4/5)/(a^4/9) = 9/5$ for a uniform one, which
+the tests use to tell them apart.
+
+\paragraph{Implementation.} \code{VarianceScaling} is the base class of the
+six initializers. A subclass sets \code{_distribution} to \code{"normal"} or
+\code{"uniform"} and implements \code{_variance(fan_in, fan_out)}; an unknown
+distribution raises \code{ValueError}. The weights are drawn with
+\code{random_generator.normal(0, sqrt(variance))} or
+\code{random_generator.uniform(-a, a)} directly, so an initializer gives
+bit-for-bit the same array as that generator call with the same seed, which
+is how the tests pin down the formulas.
+
+\paragraph{Fixed-scale initializers.} These ignore the layer size. The
+class \code{RandomNormal} draws from a normal distribution with a fixed mean
+and standard deviation (defaults $0$ and $0.05$), and the class
+\code{RandomUniform} from $\mathcal{U}[\mathit{low}, \mathit{high})$
+(defaults $\pm 0.05$). They are useful for small experiments and tests, not
+for deep networks.
+Hyperparameters are validated with \code{finite_float}
+(Section~\ref{sec:finite-float}); \code{std} must be positive, \code{high}
+must exceed \code{low}, and the width \code{high - low} must be finite
+(NumPy cannot sample $\mathcal{U}[-10^{308}, 10^{308})$).
+
+\subsection{Tests}
+\label{sec:initializers-tests}
+
+The tests are in \code{tests/test_initializers.py}. Statistical tests use
+fixed seeds, so they are deterministic, with tolerances of several standard
+errors (e.g.\ the relative standard error of a sample variance of $n$ normal
+values is $\sqrt{2/n}$, of $n$ uniform values $\sqrt{0.8/n}$).
+
+% Ragged right: long test names break after "_" without stretching the lines.
+\begingroup
+\raggedright
+\begin{enumerate}
+  \item \emph{Exact values.} Every initializer, for seven shapes including
+        $(10, 1000)$ and $(1000, 10)$ (so LeCun, He and Glorot differ),
+        equals the direct generator call with the documented variance or
+        limit: \code{test_variance_scaling_equals_the_direct_generator_call},
+        \code{test_glorot_uniform_limit_is_sqrt_six_over_fan_sum}.
+  \item \emph{Statistics} of $240\,000$ samples: mean and variance, uniform
+        values inside $[-a, a)$ and close to both ends, untruncated normal
+        tails, kurtosis $3$ versus $9/5$, uncorrelated entries:
+        \code{test_variance_scaling_sample_mean_and_variance},
+        \code{test_normal_initializers_are_not_truncated},
+        \code{test_kurtosis_distinguishes_normal_from_uniform}.
+  \item \emph{Signal propagation} (Section~\ref{sec:layer-variance}) through
+        30 layers of width 200: He keeps a ReLU signal, LeCun lets it shrink
+        by $\frac12$ per layer, LeCun and square Glorot keep a linear
+        signal, fixed scales vanish or explode, and the Glorot forward and
+        backward factors sum to $2$:
+        \code{test_he_keeps_the_signal_of_a_deep_relu_network},
+        \code{test_lecun_lets_a_deep_relu_signal_vanish_by_one_half_per_layer}.
+  \item \emph{Randomness.} Same seed, same array; the generator is advanced
+        (consecutive calls differ); \code{Zeros} draws nothing; the global
+        NumPy state is untouched:
+        \code{test_the_global_numpy_random_state_is_never_touched}.
+  \item \emph{Validation and contract.} Valid shapes as tuples, lists,
+        NumPy integers and arrays; 20 malformed shapes raise
+        \code{ValueError}; eight non-generators raise \code{TypeError};
+        hyperparameter checks; new, writable, C-ordered float64 arrays;
+        aliases; abstract hooks; a subclass with an unknown distribution;
+        and custom subclasses inheriting all checks, including the check of
+        the produced shape:
+        \code{test_malformed_shapes_raise_value_error},
+        \code{test_custom_initializer_inherits_validation_and_shape_check}.
+\end{enumerate}
+\endgroup
+
+\paragraph{Mutation testing.} 28 bugs were injected into the module: wrong
+variances ($1/n_{\text{out}}$ for LeCun, $1/n_{\text{in}}$ for He, wrong
+Glorot formulas), the variance used as a standard deviation, the uniform
+limit $\sqrt{s^2}$ instead of $\sqrt{3s^2}$, sampling $[0, a)$, a truncated
+normal, the global random generator, missing shape, generator and
+hyperparameter checks, \code{Zeros} consuming randomness, a wrong alias, and
+others. 27 make a test fail. The remaining one keeps NumPy integer types in
+the validated shape tuple, which changes no observable behaviour (an
+equivalent mutation).
