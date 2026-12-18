@@ -1,0 +1,58 @@
+"""Tests of the private hyperparameter validation helpers (src/mlkit/_validation.py)."""
+
+import fractions
+
+import numpy as np
+import pytest
+
+from mlkit._validation import finite_float
+
+
+@pytest.mark.parametrize("value, expected", [
+    (0, 0.0), (3, 3.0), (-2, -2.0), (0.5, 0.5), (-1e300, -1e300), (5e-324, 5e-324),
+    (np.int8(4), 4.0), (np.int64(-7), -7.0), (np.uint16(9), 9.0),
+    (np.float16(0.5), 0.5), (np.float32(0.25), 0.25), (np.float64(1.5), 1.5),
+    (fractions.Fraction(1, 4), 0.25),
+])
+def test_accepts_finite_real_numbers_and_returns_a_python_float(value, expected):
+    result = finite_float(value, "alpha")
+    assert result == expected and type(result) is float
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"),
+                                   np.nan, np.float32("inf"), np.float64("-inf")])
+def test_rejects_nan_and_infinity_with_value_error(value):
+    with pytest.raises(ValueError, match="alpha must be finite"):
+        finite_float(value, "alpha")
+
+
+@pytest.mark.parametrize("value", [
+    True, False, np.True_, np.False_,          # bool is an int in Python, but never meant here
+    "0.5", "", b"1", None, [0.5], (0.5,), {0.5},
+    np.array(0.5), np.array([0.5]),            # arrays, even 0-d, are not scalars here
+    1 + 0j, complex(1, 2), np.complex128(1),   # complex numbers have no order
+    object(),
+])
+def test_rejects_non_real_values_with_type_error(value):
+    with pytest.raises(TypeError, match="alpha must be a real number"):
+        finite_float(value, "alpha")
+
+
+def test_error_messages_name_the_parameter():
+    with pytest.raises(ValueError, match="learning_rate"):
+        finite_float(float("nan"), "learning_rate")
+    with pytest.raises(TypeError, match="delta"):
+        finite_float("1", "delta")
+
+
+def test_largest_finite_float_is_accepted():
+    largest = np.finfo(np.float64).max
+    assert finite_float(largest, "x") == largest
+    assert finite_float(-largest, "x") == -largest
+
+
+@pytest.mark.parametrize("huge", [10 ** 400, -(10 ** 400)])
+def test_integer_too_large_for_float_raises_value_error(huge):
+    """float(10**400) raises OverflowError in Python; it is reported as non-finite."""
+    with pytest.raises(ValueError, match="x must be finite"):
+        finite_float(huge, "x")

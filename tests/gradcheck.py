@@ -120,6 +120,48 @@ def numerical_gradient(scalar_function, input_array, epsilon=1e-5):
     return gradient
 
 
+def check_activation_gradient(activation, input_array, random_generator, epsilon=1e-5):
+    """Relative error between ``activation.backward`` and finite differences.
+
+    An activation maps an array to an array, but `numerical_gradient` needs a
+    scalar function. The surrogate loss
+
+        L(x) = sum(f(x) * g)        (g fixed, random)
+
+    has ``dL/dy = g``, so by the chain rule ``dL/dx`` must equal
+    ``activation.backward(g)``. A random ``g`` (rather than all ones) also
+    exposes errors that only show up when the upstream gradient differs
+    between elements, e.g. a softmax Jacobian applied transposed, or a
+    backward that ignores ``g``.
+
+    Note:
+        The finite differences run ``forward`` many times, so the
+        activation's cache ends in the state of the last perturbed call. Run
+        ``forward`` again before reusing the activation.
+
+    Args:
+        activation (Activation): Object with ``forward`` and ``backward``.
+        input_array (array_like): Test point. Keep it away from kinks
+            (e.g. x = 0 for ReLU), where finite differences disagree with the
+            analytic sub-gradient legitimately.
+        random_generator (np.random.Generator): Source of ``g``.
+        epsilon (float, optional): Perturbation size. Default 1e-5.
+
+    Returns:
+        float: `relative_error` between the analytic and numerical gradients.
+    """
+    point = np.array(input_array, dtype=np.float64)
+    upstream_grad = random_generator.normal(size=point.shape)
+
+    activation.forward(point.copy())  # copy: the activation may cache its input
+    analytic_grad = activation.backward(upstream_grad)
+
+    def surrogate_loss(perturbed_input):
+        return np.sum(activation.forward(perturbed_input) * upstream_grad)
+
+    return relative_error(analytic_grad, numerical_gradient(surrogate_loss, point, epsilon))
+
+
 def relative_error(analytic_grad, numerical_grad, floor=1e-12):
     """Scale-independent distance between two gradients.
 

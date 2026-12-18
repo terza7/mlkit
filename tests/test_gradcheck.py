@@ -8,7 +8,8 @@ helper cannot hide a bug in the other).
 import numpy as np
 import pytest
 
-from gradcheck import numerical_gradient, relative_error
+from gradcheck import check_activation_gradient, numerical_gradient, relative_error
+from mlkit.neural_network.activations import Activation, Tanh
 
 
 # ============================ numerical_gradient ============================
@@ -79,7 +80,7 @@ def test_nested_lists_are_accepted():
 def test_zero_dimensional_input():
     gradient = numerical_gradient(lambda x: x ** 2, 3.0)
     assert gradient.shape == ()
-    assert gradient == pytest.approx(6.0, rel=1e-9)
+    assert gradient == pytest.approx(6.0, rel=1e-9, abs=0.0)
 
 
 def test_empty_input_gives_empty_gradient_without_calling_the_function():
@@ -225,7 +226,7 @@ def test_is_bounded_by_zero_and_one():
 def test_is_symmetric():
     rng = np.random.default_rng(1)
     first, second = rng.normal(size=(3, 4)), rng.normal(size=(3, 4))
-    assert relative_error(first, second) == pytest.approx(relative_error(second, first), rel=1e-15)
+    assert relative_error(first, second) == pytest.approx(relative_error(second, first), rel=1e-15, abs=0.0)
 
 
 @pytest.mark.parametrize("factor", [1e-3, 1e3])
@@ -260,9 +261,9 @@ def test_flags_a_one_percent_error_and_accepts_rounding_noise():
 def test_floor_only_matters_for_tiny_gradients():
     # Opposite directions would give 1, but the denominator 2e-14 is below the
     # floor 1e-12, so the result is 2e-14 / 1e-12 = 0.02.
-    assert relative_error([1e-14], [-1e-14]) == pytest.approx(0.02, rel=1e-12)
+    assert relative_error([1e-14], [-1e-14]) == pytest.approx(0.02, rel=1e-12, abs=0.0)
     # A larger floor changes nothing once the norms exceed it.
-    assert relative_error([1.0], [2.0], floor=1e-3) == pytest.approx(1.0 / 3.0, rel=1e-15)
+    assert relative_error([1.0], [2.0], floor=1e-3) == pytest.approx(1.0 / 3.0, rel=1e-15, abs=0.0)
 
 
 @pytest.mark.parametrize("bad_floor", [0.0, -1e-12, float("nan"), float("inf")])
@@ -310,3 +311,54 @@ def test_correct_analytic_gradient_passes_and_wrong_one_is_caught():
     assert relative_error(correct, numerical) < 1e-8
     assert relative_error(correct / 2, numerical) > 0.1        # forgotten factor 2
     assert relative_error(-correct, numerical) == pytest.approx(1.0)  # wrong sign
+
+
+# ========================= check_activation_gradient =========================
+class _BrokenTanh(Tanh):
+    """Forgets the square: 1 - tanh(x) instead of 1 - tanh(x)^2."""
+
+    def _backward(self, upstream_grad):
+        return upstream_grad * (1.0 - self._cached_output)
+
+
+class _IgnoresUpstreamGradient(Tanh):
+    """Returns f'(x) instead of g * f'(x): only a random g exposes it."""
+
+    def _backward(self, upstream_grad):
+        return 1.0 - self._cached_output ** 2
+
+
+class _ScaledIdentity(Activation):
+    """f(x) = 3x, written from scratch to test the helper on a new activation."""
+
+    def _forward(self, input_array, training):
+        return 3.0 * input_array
+
+    def _backward(self, upstream_grad):
+        return 3.0 * upstream_grad
+
+
+def test_check_activation_gradient_passes_for_correct_activations():
+    point = np.random.default_rng(0).normal(size=(4, 3))
+    assert check_activation_gradient(Tanh(), point, np.random.default_rng(1)) < 1e-8
+    assert check_activation_gradient(_ScaledIdentity(), point, np.random.default_rng(1)) < 1e-8
+
+
+@pytest.mark.parametrize("broken", [_BrokenTanh, _IgnoresUpstreamGradient])
+def test_check_activation_gradient_detects_broken_backward(broken):
+    point = np.random.default_rng(2).normal(size=(4, 3))
+    assert check_activation_gradient(broken(), point, np.random.default_rng(3)) > 1e-2
+
+
+def test_check_activation_gradient_returns_float_and_is_reproducible():
+    point = np.random.default_rng(4).normal(size=(3, 2))
+    first = check_activation_gradient(Tanh(), point, np.random.default_rng(7))
+    second = check_activation_gradient(Tanh(), point, np.random.default_rng(7))
+    assert type(first) is float and first == second
+
+
+def test_check_activation_gradient_does_not_modify_the_input():
+    point = np.random.default_rng(5).normal(size=(3, 2))
+    original = point.copy()
+    check_activation_gradient(Tanh(), point, np.random.default_rng(0))
+    np.testing.assert_array_equal(point, original)

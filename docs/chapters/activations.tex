@@ -1,0 +1,528 @@
+% Documents src/mlkit/neural_network/activations.py (and src/mlkit/_validation.py).
+\section{Activation functions (\texttt{neural\_network/activations.py})}
+\label{sec:activations}
+
+\subsection{Idea of the file}
+
+A neural network alternates linear maps with non-linear functions. Without the
+non-linearity, a stack of \code{Dense} layers $x \mapsto W_2(W_1 x + b_1) + b_2$
+collapses to a single affine map $x \mapsto W x + b$, so depth would add
+nothing. An \emph{activation} supplies the non-linearity. It is a layer
+without trainable parameters, and in a multilayer perceptron every
+\code{Dense} layer is followed by one, e.g.\ \texttt{[Dense, ReLU, Dense, Softmax]}.
+
+The file \code{src/mlkit/neural_network/activations.py} contains:
+\begin{itemize}
+  \item the base class \code{Activation}, which implements the layer contract
+        once (Section~\ref{sec:activation-contract});
+  \item the helper \code{stable_sigmoid} (Section~\ref{sec:stable-sigmoid});
+  \item twelve activations: \code{Linear}, \code{Sigmoid}, \code{Tanh},
+        \code{ReLU}, \code{LeakyReLU}, \code{ELU}, \code{SELU},
+        \code{Softplus}, \code{Softmax}, \code{Swish} (alias \code{SiLU})
+        and \code{GELU}.
+\end{itemize}
+For every activation this chapter gives the definition, the derivative used
+in \code{backward}, and the numerical precautions taken in the code. The
+hyperparameter check \code{finite_float} from \code{src/mlkit/_validation.py}
+is documented here too (Section~\ref{sec:finite-float}), because the
+activations are its first users.
+
+\subsection{The layer contract}
+\label{sec:activation-contract}
+
+\paragraph{Forward and backward.} Let $L$ be the scalar loss and $y = f(x)$
+the output of an activation. \code{forward(x)} returns $y$. \code{backward(g)}
+receives the \emph{upstream gradient} $g = \partial L / \partial y$ (same
+shape as $y$) and returns $\partial L / \partial x$. By the chain rule,
+\begin{equation}
+  \label{eq:activation-chain-rule}
+  \frac{\partial L}{\partial x_j} = \sum_i \frac{\partial L}{\partial y_i}
+  \frac{\partial y_i}{\partial x_j} = \sum_i g_i J_{ij},
+  \qquad J_{ij} = \frac{\partial y_i}{\partial x_j}.
+\end{equation}
+For an \emph{element-wise} activation, $y_i = f(x_i)$ depends on $x_i$ only,
+so $J$ is diagonal with $J_{ii} = f'(x_i)$ and~\eqref{eq:activation-chain-rule}
+reduces to
+\begin{equation}
+  \label{eq:elementwise-backward}
+  \frac{\partial L}{\partial x_i} = g_i\, f'(x_i),
+  \qquad\text{i.e.}\qquad \text{\code{backward(g)}} = g \odot f'(x).
+\end{equation}
+The $n\times n$ Jacobian is never built. \code{Softmax} is the only activation
+here that is not element-wise (Section~\ref{sec:softmax}).
+
+\paragraph{Template method.} The base class \code{Activation} implements the
+public methods \code{forward} and \code{backward} once. They validate their
+arguments and then call the hooks \code{_forward} and \code{_backward}, which
+contain only the mathematics. The checks are:
+\begin{enumerate}
+  \item \emph{Real numbers only.} Every input is converted to float64.
+        Booleans and integers are accepted. Strings, objects, complex numbers
+        and dates raise \code{TypeError}: NumPy itself would silently turn
+        \code{"1.5"} into $1.5$ and \code{None} into NaN.
+  \item \emph{Call order.} \code{backward} before any successful
+        \code{forward} raises \code{RuntimeError}. The cached input shape is
+        stored only after \code{_forward} has succeeded, so a failed forward
+        (e.g.\ a 1-D input to \code{Softmax}) leaves the previous cache intact.
+  \item \emph{Exact gradient shape.} An upstream gradient whose shape differs
+        from the forward input's shape raises \code{ValueError}, even when the
+        two shapes are broadcastable. Example: for an input of shape $(3,1)$
+        and a gradient of shape $(3,)$, the product $g \odot f'(x)$ would
+        broadcast to $(3,3)$ and return a wrong result without any error.
+\end{enumerate}
+A new activation therefore needs only the two hooks and inherits all checks.
+
+\paragraph{Memory conventions.} No method modifies its arguments in place.
+In return, \code{forward} may cache its input by reference, and
+\code{backward} of \code{Linear} returns the upstream gradient object itself.
+Callers must not modify returned arrays, or the array passed to
+\code{forward} before the matching \code{backward}, in place. The argument
+\code{training} is accepted by every \code{forward} and ignored: it belongs to
+the layer protocol because layers such as dropout behave differently during
+training.
+
+\paragraph{Numerical conventions.}
+\begin{itemize}
+  \item Valid input never triggers a RuntimeWarning, even for inputs such as
+        $\pm 10^{300}$ (the test suite turns every warning into an error).
+        The only exception is a result that truly exceeds the float64 range
+        (\code{SELU}, Section~\ref{sec:elu-selu}).
+  \item NaN input propagates to the affected elements, silently.
+  \item \texttt{np.where(c, a, b)} evaluates \emph{both} \code{a} and \code{b}
+        for every element. A discarded branch can still overflow and warn, so
+        exponentials of possibly large positive values are evaluated on
+        $\min(x, 0)$ instead of $x$.
+\end{itemize}
+
+\subsection{\texttt{stable\_sigmoid}}
+\label{sec:stable-sigmoid}
+
+The logistic function is
+\[
+  \sigma(x) = \frac{1}{1 + e^{-x}} .
+\]
+The formula as written overflows for $x \lesssim -709$: $e^{-x}$ exceeds the
+largest float64 ($\approx 1.8\cdot10^{308}$) and NumPy warns. Let
+$e = e^{-|x|} \in (0, 1]$, which never overflows. For $x \ge 0$,
+$e^{-x} = e$ and $\sigma(x) = 1/(1+e)$. For $x < 0$, multiply numerator and
+denominator by $e^{x} = e$:
+\[
+  \sigma(x) = \frac{e^{x}}{e^{x} + 1} = \frac{e}{1 + e} .
+\]
+Hence
+\begin{equation}
+  \label{eq:stable-sigmoid}
+  \sigma(x) =
+  \begin{cases}
+    1/(1 + e), & x \ge 0,\\
+    e/(1 + e), & x < 0,
+  \end{cases}
+  \qquad e = e^{-|x|}.
+\end{equation}
+Both branches are safe everywhere ($1 + e \in (1, 2]$), so evaluating both in
+\code{np.where} is harmless. For large $|x|$, $e$ underflows to $0$ and the
+result is exactly $1$ or $0$. For $x < 0$ the second branch also keeps full
+\emph{relative} precision: $\sigma(-700) \approx 10^{-304}$ is computed
+correctly, whereas $1 - \sigma(700)$ would be $0$. The helper is shared by
+\code{Sigmoid}, \code{Softplus}, \code{Swish} and \code{GELU}.
+
+\subsection{\texttt{Linear}, \texttt{Sigmoid} and \texttt{Tanh}}
+\label{sec:sigmoid-tanh}
+
+\paragraph{Linear.} $f(x) = x$, $f'(x) = 1$, so \code{backward(g)} returns
+$g$. It is the output ``activation'' of a regression network. \code{forward}
+returns a copy, so the output never shares memory with the caller's input.
+
+\paragraph{Sigmoid.} $f = \sigma$, range $(0,1)$. Differentiating,
+\[
+  \sigma'(x) = \frac{e^{-x}}{(1 + e^{-x})^2}
+  = \underbrace{\frac{1}{1 + e^{-x}}}_{\sigma(x)}\cdot
+    \underbrace{\frac{e^{-x}}{1 + e^{-x}}}_{1 - \sigma(x)}
+  = \sigma(x)\bigl(1 - \sigma(x)\bigr).
+\]
+The derivative is a function of the \emph{output} alone, so \code{forward}
+caches $y = \sigma(x)$ and \code{backward} returns $g \odot y(1-y)$. The
+product $y(1-y)$ with $y + (1-y) = 1$ is largest for $y = \tfrac12$, so the
+maximum derivative is $\sigma'(0) = \tfrac14$; for large $|x|$ it tends to $0$
+(saturation, the cause of vanishing gradients in deep sigmoid networks).
+Symmetry:
+$1 - \sigma(x) = \frac{e^{-x}}{1 + e^{-x}} = \frac{1}{e^{x} + 1} = \sigma(-x)$.
+
+\paragraph{Tanh.} $f(x) = \tanh x = \frac{e^{x} - e^{-x}}{e^{x} + e^{-x}}$,
+range $(-1,1)$, odd and zero-centred. By the quotient rule,
+\[
+  \tanh'(x) = \frac{(e^{x}+e^{-x})^2 - (e^{x}-e^{-x})^2}{(e^{x}+e^{-x})^2}
+  = 1 - \tanh^2 x ,
+\]
+again a function of the output, which is cached; the maximum is $1$ at $x=0$.
+Tanh is a rescaled sigmoid:
+\[
+  2\sigma(2x) - 1 = \frac{2 - (1 + e^{-2x})}{1 + e^{-2x}}
+  = \frac{1 - e^{-2x}}{1 + e^{-2x}}
+  = \frac{e^{x} - e^{-x}}{e^{x} + e^{-x}} = \tanh x .
+\]
+\code{np.tanh} is already stable: it saturates to exactly $\pm 1$ without
+overflow.
+
+\subsection{\texttt{ReLU} and \texttt{LeakyReLU}}
+\label{sec:relu}
+
+\paragraph{ReLU.} $f(x) = \max(0, x)$, with $f'(x) = 1$ for $x > 0$ and
+$f'(x) = 0$ for $x < 0$. At the kink $x = 0$ the derivative does not exist;
+every value in $[0,1]$ is a sub-gradient, and the code uses the convention
+$f'(0) = 0$. Only the boolean mask $x > 0$ is cached; multiplying $g$ by it
+treats \code{True} as $1$ and \code{False} as $0$. \code{np.maximum}
+propagates NaN. Identity used in the tests: $\max(0,x) = \tfrac12(x + |x|)$.
+
+\paragraph{LeakyReLU.} With a slope $\alpha \in [0, 1]$ (default $0.01$),
+\[
+  f(x) = \begin{cases} x, & x > 0,\\ \alpha x, & x \le 0,\end{cases}
+  \qquad
+  f'(x) = \begin{cases} 1, & x > 0,\\ \alpha, & x \le 0.\end{cases}
+\]
+The convention at the kink is $f'(0) = \alpha$. A ReLU unit whose input is
+negative for every sample receives zero gradient and never recovers (a
+``dead'' unit); the slope $\alpha > 0$ keeps it trainable. $\alpha = 0$ gives
+ReLU and $\alpha = 1$ the identity. $\alpha > 1$ is rejected: it is no longer
+a leaky ReLU, and $\alpha x$ could overflow.
+
+\subsection{\texttt{ELU} and \texttt{SELU}}
+\label{sec:elu-selu}
+
+\paragraph{ELU.} For $\alpha > 0$ (default $1$),
+\[
+  f(x) = \begin{cases} x, & x > 0,\\ \alpha\,(e^{x} - 1), & x \le 0,\end{cases}
+  \qquad
+  f'(x) = \begin{cases} 1, & x > 0,\\ \alpha\, e^{x}, & x \le 0.\end{cases}
+\]
+The range is $(-\alpha, \infty)$: negative inputs saturate smoothly at
+$-\alpha$. At $x = 0$ both one-sided limits of $f$ are $0$, so $f$ is
+continuous; the one-sided derivatives are $1$ and $\alpha$, so $f$ is $C^1$
+only for $\alpha = 1$. The code uses the left derivative, $f'(0) = \alpha$.
+
+\paragraph{Cancellation and \texttt{expm1}.} For small negative $x$, $e^{x}$ is
+close to $1$ and the subtraction $e^{x} - 1$ cancels catastrophically. The
+computed $\hat e = e^{x}(1 + \delta)$ with $|\delta| \le \unitroundoff$ has an
+absolute error of about $\unitroundoff$, so the relative error of
+$\hat e - 1 \approx x$ is about $\unitroundoff/|x|$: for $x = -10^{-10}$ only
+about six correct digits remain, and for $|x| < \unitroundoff$ the result is
+$0$. \code{np.expm1(x)} computes $e^{x} - 1$ directly to full relative
+precision. In \code{backward} the derivative is $\alpha e^{x}$, so
+\code{np.exp} (not \code{np.expm1}) is correct there.
+
+\paragraph{The discarded branch.} \texttt{np.where(x > 0, x, alpha*expm1(x))}
+would evaluate $e^{1000}$ for $x = 1000$ and warn about overflow, even though
+that value is thrown away. The exponential is therefore evaluated on
+$\min(x, 0)$, which equals $x$ wherever the branch is used and is $\le 0$
+everywhere.
+
+\paragraph{SELU.} The scaled ELU is
+\[
+  f(x) = \lambda \begin{cases} x, & x > 0,\\ \alpha\,(e^{x} - 1), & x \le 0,
+  \end{cases}
+  \qquad \lambda \approx 1.0507009873554805,\quad
+  \alpha \approx 1.6732632423543772,
+\]
+i.e.\ $\lambda\cdot\mathrm{ELU}_\alpha$; its derivative is $\lambda$ for
+$x > 0$ and $\lambda\alpha e^{x}$ otherwise, with the same numerical
+precautions as ELU. The constants are the solution of the two equations
+\[
+  \mathbb{E}[f(z)] = 0, \qquad \mathbb{E}[f(z)^2] = 1,
+  \qquad z \sim \mathcal{N}(0, 1),
+\]
+so a standard normal pre-activation is mapped to an output with mean $0$ and
+variance $1$. Together with LeCun-normal weights ($W_{ij} \sim
+\mathcal{N}(0, 1/n_{\text{in}})$, which keeps the pre-activations of the next
+layer at variance $\approx 1$) the mean and variance stay near $(0, 1)$ from
+layer to layer: the network is \emph{self-normalizing}. This holds only for
+these values, which is why they are class constants and not arguments.
+
+\paragraph{The one overflow.} For $x > \text{float64 max}/\lambda \approx
+1.71\cdot10^{308}$ the true value $\lambda x$ exceeds the largest float64;
+the result is $\infty$ with an overflow warning. This is not a numerical
+defect but the range limit of float64, and SELU is the only activation here
+whose output can exceed its input in magnitude.
+
+\subsection{\texttt{Softplus}}
+\label{sec:softplus}
+
+Softplus is a smooth version of ReLU:
+\[
+  f(x) = \ln(1 + e^{x}), \qquad
+  f'(x) = \frac{e^{x}}{1 + e^{x}} = \sigma(x),
+\]
+with range $(0, \infty)$. The derivative is computed with
+\code{stable_sigmoid}.
+
+\paragraph{Stable form.} The formula as written returns $\infty$ for
+$x \gtrsim 709$. For $x \ge 0$, factor out $e^{x}$:
+\[
+  \ln(1 + e^{x}) = \ln\bigl(e^{x}(e^{-x} + 1)\bigr) = x + \ln(1 + e^{-x}).
+\]
+For $x < 0$ the definition already contains $e^{x} = e^{-|x|}$. Both cases
+together:
+\begin{equation}
+  \label{eq:stable-softplus}
+  f(x) = \max(x, 0) + \operatorname{log1p}\bigl(e^{-|x|}\bigr),
+\end{equation}
+where $e^{-|x|} \in (0,1]$ never overflows and \code{log1p} computes
+$\ln(1 + t)$ accurately for tiny $t$ (for $x = -700$, $f(x) \approx
+e^{-700}$ to full relative precision). \texttt{np.logaddexp(0, x)} computes the
+same value but warns for NaN input, which would break the NaN convention.
+
+\paragraph{Properties.} Subtracting~\eqref{eq:stable-softplus} at $-x$ gives
+$f(x) - f(-x) = \max(x,0) - \max(-x,0) = x$. Since
+$f(x) - \max(x, 0) = \ln(1 + e^{-|x|}) \in (0, \ln 2]$, softplus lies above
+ReLU by at most $\ln 2$, with the largest gap at $x = 0$.
+
+\subsection{\texttt{Softmax}}
+\label{sec:softmax}
+
+\paragraph{Definition.} \code{Softmax} acts on an input of shape
+$(n_{\text{samples}}, K)$, row by row. For one row $z \in \R^K$,
+\[
+  s_i = \frac{e^{z_i}}{\sum_{j=1}^{K} e^{z_j}}, \qquad i = 1,\dots,K .
+\]
+Every $s_i > 0$ and $\sum_i s_i = 1$, so each output row is a probability
+distribution over $K$ classes. A non-2-D input or $K = 0$ raises
+\code{ValueError}.
+
+\paragraph{Shift invariance.} For every constant $c$,
+\[
+  \frac{e^{z_i - c}}{\sum_j e^{z_j - c}}
+  = \frac{e^{-c}\, e^{z_i}}{e^{-c}\sum_j e^{z_j}} = s_i .
+\]
+The code takes $c = \max_j z_j$. After the shift every exponent is $\le 0$,
+so nothing overflows, and the largest term is $e^{0} = 1$, so the
+denominator lies in $[1, K]$ and is never $0$.
+
+\paragraph{Infinite logits.} A logit $-\infty$ gives $e^{-\infty} = 0$,
+i.e.\ probability exactly $0$ (useful to mask a class), as long as the row has
+a finite maximum. A row whose maximum is $+\infty$, or which contains only
+$-\infty$, has no well-defined softmax: the shift gives $\infty - \infty$ and
+the row becomes NaN, silently, like a row containing NaN. For finite but
+extreme logits such as $(10^{308}, -10^{308})$ the shifted value
+$-2\cdot10^{308}$ overflows to $-\infty$, whose exponential $0$ is the correct
+probability; the overflow warning in the shift is therefore suppressed.
+Rows never affect each other.
+
+\paragraph{Jacobian.} Write $S = \sum_j e^{z_j}$, so $s_i = e^{z_i}/S$ and
+$\partial S / \partial z_j = e^{z_j}$. By the quotient rule,
+\[
+  \frac{\partial s_i}{\partial z_j}
+  = \frac{\delta_{ij} e^{z_i} S - e^{z_i} e^{z_j}}{S^2}
+  = s_i \delta_{ij} - s_i s_j
+  = s_i(\delta_{ij} - s_j),
+\]
+where $\delta_{ij}$ is $1$ for $i = j$ and $0$ otherwise.
+
+\paragraph{Backward without the Jacobian.}
+Inserting this into~\eqref{eq:activation-chain-rule}:
+\[
+  \frac{\partial L}{\partial z_j}
+  = \sum_i g_i\, s_i (\delta_{ij} - s_j)
+  = g_j s_j - s_j \sum_i g_i s_i
+  = s_j \Bigl(g_j - \sum_i g_i s_i\Bigr).
+\]
+The code computes the scalar $\sum_i g_i s_i$ per row and returns
+$s \odot (g - \sum_i g_i s_i)$: $O(K)$ work per row instead of building the
+$K \times K$ Jacobian. Two consequences, both tested:
+\begin{itemize}
+  \item each gradient row sums to zero:
+        $\sum_j s_j g_j - \bigl(\sum_j s_j\bigr)\sum_i g_i s_i = 0$, because
+        adding a constant to all logits of a row does not change the output;
+  \item a constant upstream gradient $g = c\mathbf{1}$ gives
+        $s_j(c - c) = 0$.
+\end{itemize}
+
+\paragraph{Two classes.} For $K = 2$,
+$s_1 = \frac{e^{z_1}}{e^{z_1} + e^{z_2}} = \frac{1}{1 + e^{-(z_1 - z_2)}}
+= \sigma(z_1 - z_2)$: softmax generalizes the sigmoid. For $K = 1$ the output
+is always $1$ and the gradient always $0$.
+
+\subsection{\texttt{Swish} / \texttt{SiLU}}
+\label{sec:swish}
+
+\paragraph{Definition and derivative.} $f(x) = x\,\sigma(x)$. Writing
+$s = \sigma(x)$ and using $\sigma' = s(1 - s)$, the product rule gives
+\[
+  f'(x) = s + x\, s (1 - s) = s\bigl(1 + x(1 - s)\bigr),
+  \qquad f'(0) = \tfrac12 .
+\]
+\code{forward} caches both $x$ and $s$. \code{SiLU} is the same class under
+its other common name.
+
+\paragraph{Properties.} Swish is smooth, unbounded above and bounded below.
+From $\sigma(-x) = 1 - \sigma(x)$,
+\[
+  f(x) - f(-x) = x\sigma(x) + x\sigma(-x) = x\bigl(\sigma(x) + 1 - \sigma(x)\bigr) = x .
+\]
+Swish is \emph{not} monotonic. At its minimum $x^\ast < 0$, $f'(x^\ast) = 0$
+and $s > 0$ give $1 + x^\ast(1 - s) = 0$, i.e.\ $s = 1 + 1/x^\ast$, and then
+\[
+  f(x^\ast) = x^\ast s = x^\ast + 1 .
+\]
+Numerically $x^\ast \approx -1.2784645$ and $f(x^\ast) \approx -0.2784645$.
+
+\paragraph{Numerics.} \code{stable_sigmoid} never overflows. For
+$x \lesssim -745$, $s$ underflows to $0$ and $f(x) = 0$, which is the
+correctly rounded value of $x e^{x}$ there.
+
+\subsection{\texttt{GELU}}
+\label{sec:gelu}
+
+\paragraph{Definition.} The Gaussian error linear unit is
+$f(x) = x\,\Phi(x)$, where $\Phi(x) = \tfrac12\bigl(1 + \operatorname{erf}(x/\sqrt2)\bigr)$
+is the standard normal CDF. NumPy has no \code{erf}, so the standard tanh
+approximation is used:
+\begin{equation}
+  \label{eq:gelu-tanh}
+  f(x) = \tfrac12 x\bigl(1 + \tanh u\bigr), \qquad
+  u = \sqrt{2/\pi}\,\bigl(x + 0.044715\,x^3\bigr).
+\end{equation}
+Its largest deviation from the exact GELU is about $4.7\cdot10^{-4}$, at
+$|x| \approx 2.7$.
+
+\paragraph{Sigmoid form.} By Section~\ref{sec:sigmoid-tanh},
+$1 + \tanh u = 2\sigma(2u)$, hence
+\[
+  f(x) = x\,\sigma(2u).
+\]
+The two forms are equal mathematically, but not in floating point. For
+$x \lesssim -8$, $\tanh u$ rounds to exactly $-1$ and $1 + \tanh u$ cancels to
+$0$, while $\sigma(2u)$ computed by~\eqref{eq:stable-sigmoid} keeps full
+relative precision; e.g.\ $f(-10) \approx -1.2\cdot10^{-37}$ instead of $0$.
+
+\paragraph{Derivative.} With $s = \sigma(2u)$ and
+$u' = \sqrt{2/\pi}\,(1 + 3\cdot 0.044715\,x^2)$, the product and chain rules
+give
+\[
+  f'(x) = s + x\cdot s(1 - s)\cdot 2u', \qquad f'(0) = \tfrac12 .
+\]
+
+\paragraph{Clipping.} $x^3$ overflows for $|x| \gtrsim 5.6\cdot10^{102}$.
+The code therefore computes $u$ and $u'$ from $\operatorname{clip}(x, -50, 50)$.
+This changes nothing: for $|x| \ge 50$, $|2u| > 4000$, so $s = \sigma(2u)$ is
+already exactly $0$ or $1$ in float64, the value $x s$ is $0$ or $x$, and the
+derivative's second term contains $s(1-s) = 0$ whatever $u'$ is.
+
+\paragraph{Properties.} $u$ is odd in $x$, so $\sigma(-2u) = 1 - \sigma(2u)$
+and, exactly as for Swish, $f(x) - f(-x) = x$. GELU is smooth and not
+monotonic, with minimum $f(x^\ast) \approx -0.17004$ at $x^\ast \approx
+-0.75246$.
+
+\subsection{Hyperparameter validation (\texttt{finite\_float})}
+\label{sec:finite-float}
+
+Hyperparameters are checked once, in the constructor, so that a bad value
+fails immediately with a clear message instead of producing NaN deep inside
+training. \texttt{finite\_float(value, name)} returns \code{float(value)} and
+\begin{itemize}
+  \item accepts Python and NumPy integers and floats;
+  \item raises \code{TypeError} for \code{bool} (\code{True} is the integer $1$
+        in Python, but passing it as a slope is almost certainly a mistake),
+        strings (\code{float("0.5")} would silently accept them), \code{None},
+        complex numbers, lists and arrays;
+  \item raises \code{ValueError} for NaN, $\pm\infty$ and integers too large
+        for a float such as $10^{400}$.
+\end{itemize}
+Why infinity must be rejected: \code{ELU(alpha=inf)} would compute
+$\infty\cdot\operatorname{expm1}(0) = \infty\cdot 0 = \text{NaN}$ in the
+discarded branch for every positive input. Range checks differ between
+hyperparameters and are left to the caller: \code{LeakyReLU} requires
+$\alpha \in [0,1]$ and \code{ELU} requires $\alpha > 0$.
+
+\subsection{Tests}
+\label{sec:activations-tests}
+
+The tests are in \code{tests/test_activations.py}, organized in seven
+sections, and in \code{tests/test_validation.py}. Every activation is created
+by a fresh \emph{factory} per test, because activations keep a cache from
+their last forward call. Gradients are checked with the helper
+\code{check_activation_gradient} from \code{tests/gradcheck.py}: it draws a
+random upstream gradient $g$ and compares \code{backward(g)} with the
+numerical gradient of the surrogate loss $\sum_i f(x)_i\, g_i$, whose exact
+gradient is $J^\top g$ by~\eqref{eq:activation-chain-rule}. A random $g$
+(instead of all ones) catches a \code{backward} that ignores or mis-scales
+its argument; the helper itself is tested in \code{tests/test_gradcheck.py}.
+
+% Ragged right: long test names break after "_" without stretching the lines.
+\begingroup
+\raggedright
+\begin{enumerate}
+  \item \emph{Gradients against finite differences.} Every activation, several
+        shapes and seeds, inputs away from kinks, large inputs, a chain of
+        eight activations, and GELU around the clipping bound:
+        \code{test_backward_matches_finite_differences},
+        \code{test_backward_composes_through_a_chain_of_activations},
+        \code{test_gelu_gradient_is_correct_around_the_clipping_bound}.
+  \item \emph{Independent references.} Values and derivatives against naive
+        textbook formulas on 401 points of $[-20, 20]$ (including $x = 0$,
+        which checks the kink conventions), hand-computed values such as
+        $\sigma(\ln 3) = 0.75$ and $\tanh(\ln 2) = 0.6$, and GELU against the
+        exact erf form (deviation between $4\cdot10^{-4}$ and
+        $5\cdot10^{-4}$):
+        \code{test_forward_matches_naive_formula},
+        \code{test_derivative_at_zero_follows_the_documented_convention},
+        \code{test_gelu_is_close_to_but_not_equal_to_the_exact_erf_gelu}.
+  \item \emph{Identities and properties} derived in this chapter: symmetry of
+        $\sigma$, $\tanh x = 2\sigma(2x) - 1$, $f(x) - f(-x) = x$, SELU $=
+        \lambda\,\mathrm{ELU}_\alpha$, the $C^1$ condition $\alpha = 1$,
+        softplus bounds, the Swish minimum $f(x^\ast) = x^\ast + 1$, output
+        ranges, monotonicity, and SELU self-normalization on $2\cdot10^{6}$
+        samples and through a 30-layer LeCun-normal network:
+        \code{test_swish_minimum_satisfies_f_equals_x_plus_one},
+        \code{test_selu_keeps_mean_and_variance_through_a_deep_lecun_normal_network}.
+  \item \emph{Numerical stability.} Inputs up to $\pm1.8\cdot10^{308}$ give
+        finite values and gradients, saturation gives exact limits with zero
+        gradient, \code{expm1}, \code{log1p} and the GELU sigmoid form keep
+        relative precision, clipping changes neither value nor derivative, NaN
+        stays in its own element, $\pm\infty$ gives the mathematical limit,
+        and no discarded \code{np.where} branch warns:
+        \code{test_extreme_finite_inputs_give_finite_values_and_gradients},
+        \code{test_selu_overflows_only_where_the_true_value_exceeds_float64},
+        \code{test_no_overflow_warning_for_the_discarded_branch_of_np_where}.
+  \item \emph{Softmax.} Rows are distributions, invariance to a different
+        shift per row, uniform output for equal logits, $K = 1$ and $K = 2$,
+        row independence, class permutation, backward against the explicit
+        Jacobian product, zero row sums, $-\infty$ masking, invalid rows, and
+        shape errors that keep the previous cache:
+        \code{test_softmax_backward_equals_the_explicit_jacobian_product},
+        \code{test_softmax_failed_forward_keeps_the_previous_cache}.
+  \item \emph{Layer contract.} float64 output for every real dtype, lists
+        and scalars, \code{TypeError} for non-real input and gradients,
+        \code{RuntimeError} before forward, \code{ValueError} for wrongly
+        shaped (even broadcastable) gradients, arguments never modified,
+        read-only and non-contiguous inputs, no shared memory, the training
+        flag, determinism, repeated backward, separate caches per instance,
+        and empty batches:
+        \code{test_backward_rejects_wrongly_shaped_gradients_even_if_broadcastable},
+        \code{test_arguments_are_never_modified}.
+  \item \emph{Hyperparameters and structure.} Defaults, valid and invalid
+        $\alpha$ for \code{LeakyReLU} and \code{ELU} (58 cases), the
+        published SELU constants, abstract hooks, and a custom subclass that
+        inherits all validation:
+        \code{test_invalid_alpha_is_rejected_at_construction},
+        \code{test_custom_activation_only_needs_the_two_hooks_and_inherits_validation}.
+\end{enumerate}
+\endgroup
+
+\paragraph{\texttt{finite\_float}.} \code{tests/test_validation.py} checks every
+accepted type, the rejection of NaN and $\pm\infty$, every \code{TypeError}
+case (including \code{bool} and NumPy booleans), the parameter name in the
+error message, that float64 max is accepted, and that $10^{400}$ raises
+\code{ValueError}.
+
+\paragraph{Tolerances.} Comparisons with \texttt{pytest.approx(x, rel=r)}
+always pass \code{abs} explicitly as well: by default \code{pytest.approx}
+also accepts an absolute difference of $10^{-12}$, which for values of order
+$10^{-10}$ would hide any relative error, and did hide a deliberately
+injected \code{expm1} bug until it was fixed.
+
+\paragraph{Mutation testing.} The suite was verified by injecting 34 bugs,
+30 into the activations and 4 into \code{finite_float}: wrong derivatives,
+\code{exp} instead of \code{expm1}, missing $\min(x,0)$ guards, no clipping
+in GELU, the tanh form of GELU, a Softmax without the max shift or with a
+diagonal-only backward, missing shape, type and finiteness checks, a SELU
+constant wrong in the last digit, an unstable sigmoid and others. Every one
+makes at least one test fail.
