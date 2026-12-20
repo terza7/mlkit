@@ -1,0 +1,207 @@
+% Documents src/mlkit/optimizers.py.
+\section{Optimizers (\texttt{optimizers.py})}
+\label{sec:optimizers}
+
+\subsection{Idea of the file}
+
+After \code{network.backward} every parameter holds its gradient in
+\code{grad}. An \emph{optimizer} turns the gradients into new parameter
+values. One training step is
+\begin{verbatim}
+output = network.forward(X_batch, training=True)
+network.backward(loss.gradient(Y_batch, output))
+optimizer.step()
+\end{verbatim}
+The file \code{src/mlkit/optimizers.py} contains the base class
+\code{Optimizer} and the simplest optimizer, \code{SGD}. Later optimizers
+(momentum, Adam, \dots) differ only in the update rule, so the base class
+follows the same template-method pattern as \code{Activation}
+(Section~\ref{sec:activations}) and \code{Loss}: the public \code{step}
+does every check, the subclass hook \code{_update(parameter)} contains only
+the mathematics.
+
+\subsection{Gradient descent}
+\label{sec:sgd}
+
+Stochastic gradient descent updates every parameter $\theta$ by
+\begin{equation}
+  \label{eq:sgd}
+  \theta \gets \theta - \eta\,g,
+  \qquad g = \nabla_\theta L_B,
+\end{equation}
+with the \emph{learning rate} $\eta > 0$ and the gradient $g$ of the loss
+$L_B$ on the current batch $B$. Section~\ref{sec:gradient-step} showed that
+for small $\eta$ the loss decreases by $\eta\norm{g}^2 + O(\eta^2)$.
+
+\paragraph{Why ``stochastic''.} The loss is a mean over samples
+(Section~\ref{sec:loss-conventions}), $L = \frac1N\sum_n \ell_n$. If the batch
+$B$ of size $m$ is drawn uniformly at random, every sample appears in it with
+the same probability, so
+\[
+  \mathbb{E}\bigl[\nabla L_B\bigr]
+  = \mathbb{E}\Bigl[\frac1m\sum_{n\in B}\nabla\ell_n\Bigr]
+  = \frac1N\sum_{n=1}^N \nabla\ell_n = \nabla L :
+\]
+the batch gradient is an \emph{unbiased} estimate of the full gradient. A
+step costs $m/N$ of a full-batch step, and the noise of the estimate shrinks
+like $1/\sqrt m$. This is why training with small random batches works.
+
+\subsection{How large may the step be?}
+\label{sec:step-size}
+
+\paragraph{One dimension.} Take $L(\theta) = \frac12 a\theta^2$ with $a > 0$,
+whose gradient is $a\theta$. Rule~\eqref{eq:sgd} gives
+\[
+  \theta_{t+1} = \theta_t - \eta a\theta_t = (1 - \eta a)\,\theta_t,
+  \qquad
+  \theta_t = (1 - \eta a)^t\,\theta_0 ,
+\]
+a geometric sequence. It converges to the minimum $0$ if and only if
+$|1 - \eta a| < 1$, i.e.\
+\[
+  0 < \eta < \frac2a .
+\]
+\begin{itemize}
+  \item $\eta < 1/a$: the factor lies in $(0, 1)$, so $\theta$ approaches $0$
+        monotonically from one side.
+  \item $\eta = 1/a$: the factor is $0$, so the minimum is reached in one
+        step.
+  \item $1/a < \eta < 2/a$: the factor lies in $(-1, 0)$, so $\theta$ changes
+        sign every step but still converges.
+  \item $\eta > 2/a$: $|1 - \eta a| > 1$, so $\theta$ oscillates with growing
+        amplitude and the training diverges.
+\end{itemize}
+The curvature $a$ thus sets the scale of usable learning rates: the steeper
+the loss, the smaller the step must be.
+
+\paragraph{Many dimensions.} Near a minimum $\theta^\ast$ every smooth loss is
+approximately quadratic,
+$L(\theta) \approx L(\theta^\ast) + \frac12(\theta-\theta^\ast)^\top H
+(\theta-\theta^\ast)$, with the Hessian $H$ (symmetric, positive
+semidefinite). Then $\nabla L = H(\theta - \theta^\ast)$ and the error
+$e_t = \theta_t - \theta^\ast$ evolves as $e_{t+1} = (I - \eta H)e_t$.
+Written in the eigenvectors of $H$, this is the one-dimensional case once
+per eigenvalue $\lambda_i$: the component along eigenvector $i$ is
+multiplied by $1 - \eta\lambda_i$ in every step. All components converge if
+and only if
+\[
+  0 < \eta < \frac{2}{\lambda_{\max}} ,
+\]
+and the slowest one is the direction of the smallest eigenvalue, with the
+factor $1 - \eta\lambda_{\min}$. The ratio $\lambda_{\max}/\lambda_{\min}$
+(the \emph{condition number}) therefore decides how many steps plain gradient
+descent needs. This is the motivation for momentum and Adam in later
+chapters.
+
+\paragraph{Linear regression.} For a dense layer with the MSE loss and one
+output, write $\tilde X = [X, \mathbf 1]$ and $\tilde w = (W; b)$. Then
+\[
+  L(W, b) = \frac1N\norm{\tilde X\tilde w - y}^2
+\]
+is exactly quadratic with the Hessian
+\[
+  H = \frac2N\,\tilde X^\top\tilde X ,
+\]
+and its minimum is the least-squares solution. The tests compute
+$\lambda_{\max}$ of this matrix and check both sides of the limit:
+$\eta = 1.9/\lambda_{\max}$ converges, $\eta = 2.1/\lambda_{\max}$ diverges.
+
+\subsection{Design decisions}
+\label{sec:optimizer-design}
+
+\paragraph{The parameter collection.} \code{Optimizer(parameters)} reads any
+iterable of \code{Parameter} objects once and stores it as a tuple. A
+generator therefore works, and later changes to the caller's list do not
+matter. Rejected are:
+\begin{itemize}
+  \item a single \code{Parameter} (\code{TypeError} with the hint
+        \texttt{(layer.weights,)}); it is checked before iterating, because a
+        \code{Parameter} is not iterable and the generic message would not
+        say what went wrong;
+  \item a non-iterable, or an element that is not a \code{Parameter}, e.g.\
+        a layer instead of its parameters (\code{TypeError}, with the index
+        and the type of the element);
+  \item an empty collection (\code{ValueError});
+  \item the same \code{Parameter} object twice (\code{ValueError}): it would
+        be updated twice per step. \code{Parameter} hashes by identity
+        (Section~\ref{sec:parameter-design}), so a set finds the same object
+        twice, while two distinct parameters with equal values are accepted.
+\end{itemize}
+
+\paragraph{The learning rate} is a property validated on every assignment:
+a real, finite, positive number (\code{finite_float}, then $\eta > 0$). A
+learning-rate schedule will change it between steps, and a negative value
+would silently \emph{increase} the loss. An invalid assignment raises and
+keeps the old value. The parameters are checked before the learning rate.
+
+\paragraph{Every gradient is used exactly once.} \code{step} first checks
+that every parameter has a gradient and raises \code{RuntimeError} (naming
+the parameter) if one is \code{None}; nothing changes in that case. It then
+updates the parameters and sets each \code{grad} to \code{None} right after
+its update. Without the clearing, a second \code{step()} after a single
+\code{backward()} would apply the same, outdated gradient again, i.e.\ train
+with twice the learning rate without any error. With it, that mistake raises.
+Clearing each gradient right after its own update (not after the whole loop)
+keeps the guarantee even if an update raises part of the way through: the
+parameters updated so far have no gradient left, so a retry cannot update
+them twice. A separate \code{zero_grad()}, as in some libraries, is not
+needed: layers overwrite \code{grad} in \code{backward}, and the optimizer
+clears it.
+
+\paragraph{No in-place updates.} \code{_update} assigns a new array,
+\texttt{parameter.value = parameter.value - lr * parameter.grad}.
+The stored arrays are read-only, so \code{-=} raises
+(Section~\ref{sec:parameter-design}); arrays that a layer cached in
+\code{forward} are therefore never changed by the optimizer.
+
+\subsection{Tests}
+\label{sec:optimizers-tests}
+
+The tests are in \code{tests/test_optimizers.py}.
+
+% Ragged right: long test names break after "_" without stretching the lines.
+\begingroup
+\raggedright
+\begin{enumerate}
+  \item \emph{Construction:} tuples in order, \code{network.parameters},
+        generators, every rejected collection and element, duplicates by
+        identity, the order of the checks, \code{repr}:
+        \code{test_a_generator_is_read_once_and_kept},
+        \code{test_a_layer_instead_of_its_parameters_is_rejected}.
+  \item \emph{Learning rate:} stored as a Python float; nine invalid values,
+        each rejected at construction and on assignment, keeping the old
+        value:
+        \code{test_invalid_learning_rates_are_rejected_at_construction_and_on_assignment}.
+  \item \emph{step():} a hand example, the rule for random shapes, cleared
+        gradients, a second step without \code{backward}, atomic failure,
+        new read-only arrays, zero and NaN gradients, untouched foreign
+        parameters:
+        \code{test_a_second_step_without_backward_raises_instead_of_reusing_the_gradient},
+        \code{test_a_failed_step_changes_no_parameter}.
+  \item \emph{Convergence theory:} the quadratic trajectory equals
+        $(1-\eta a)^t$ for six step sizes on both sides of $2/a$, one step at
+        $\eta = 1/a$, oscillating divergence above $2/a$; linear regression
+        reaches the least-squares solution, converges at
+        $1.9/\lambda_{\max}$ and diverges at $2.1/\lambda_{\max}$:
+        \code{test_linear_regression_step_size_limit_is_two_over_the_largest_eigenvalue}.
+  \item \emph{End to end:} XOR is learned with a hidden layer and not without
+        one, a classifier is trained with shuffled mini-batches, and the
+        optimizer equals the manual update bit for bit:
+        \code{test_xor_is_learned}, \code{test_a_linear_model_cannot_learn_xor}.
+  \item \emph{Subclass contract:} \code{NotImplementedError} naming the
+        class, every parameter passed once in order, no call when a gradient
+        is missing, no reusable gradient after a failing update:
+        \code{test_an_update_that_raises_leaves_no_applied_gradient_behind}.
+\end{enumerate}
+\endgroup
+
+\paragraph{Mutation testing.} 21 bugs were injected: $+$ instead of $-$, the
+learning rate ignored or squared, gradients not cleared, cleared before the
+update or only after all updates, checks interleaved with updates, missing
+gradients skipped, only the first parameter updated, every missing
+validation, the learning-rate setter bypassed, the checks in the other
+order, a silent base class, a wrong \code{repr}. Every one makes a test fail.
+The first version of the code cleared the gradients only after the whole
+loop; the mutation that moved the clearing into the loop was not caught,
+which showed that the in-loop version is the safer one (see the design
+decisions). The code was changed and a test was added for it.
