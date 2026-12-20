@@ -6,6 +6,7 @@
 * `positive_int`: sizes such as the number of inputs of a layer.
 * `as_float_array`: array arguments (inputs, targets, gradients), converted
   to float64 after rejecting data that are not real numbers.
+* `class_labels`: integer class labels such as 0..9 for digits.
 """
 
 import numbers
@@ -109,3 +110,45 @@ def as_float_array(array, name=None):
         target = f" for {name}" if name else ""
         raise TypeError(f"expected real numbers{target}, got an array of dtype {array.dtype}")
     return array.astype(np.float64, copy=False)
+
+
+def class_labels(labels, n_classes, name="labels"):
+    """Return class labels as an ``np.intp`` array of shape (N,), or raise.
+
+    Used by `mlkit.data.one_hot` and later by the metrics. The rules are the
+    same as in ``SparseCategoricalCrossentropy._prepare_targets``
+    (losses.py), so one function checks labels everywhere.
+
+    Args:
+        labels (array_like): Class indices, shape (N,). Integers, or floats
+            that are whole numbers (e.g. 3.0). N = 0 is allowed.
+        n_classes (int): Number of classes K; checked with `positive_int`.
+        name (str, optional): Argument name used in error messages.
+
+    Returns:
+        np.ndarray: New ``np.intp`` array of shape (N,) with values in [0, K).
+
+    Raises:
+        TypeError: If `n_classes` is not an integer, or `labels` are not
+            numbers (dtype kind not in "iuf": bools, strings, complex and
+            objects are rejected).
+        ValueError: If `n_classes` is not positive, `labels` is not 1-D,
+            contains a value that is not a whole number (1.5, NaN, inf) or a
+            value outside [0, n_classes).
+    """
+    n_classes = positive_int(n_classes, "n_classes")
+    labels = np.asarray(labels)
+    # Bools are rejected on purpose: True/False are not class indices.
+    if labels.dtype.kind not in "iuf":
+        raise TypeError(f"{name} must be integers, got an array of dtype {labels.dtype}")
+    if labels.ndim != 1:
+        raise ValueError(f"{name} must have shape (N,), got {labels.shape}")
+    if labels.dtype.kind == "f" and not np.all(np.isfinite(labels) & (labels == np.round(labels))):
+        raise ValueError(f"{name} must be whole numbers")
+    # np.any of an empty array is False, so N = 0 passes; min/max are only
+    # evaluated (for the message) when there are values.
+    if np.any((labels < 0) | (labels >= n_classes)):
+        raise ValueError(
+            f"{name} must be in [0, {n_classes}), got values in [{labels.min()}, {labels.max()}]"
+        )
+    return labels.astype(np.intp)

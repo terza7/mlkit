@@ -5,7 +5,7 @@ import fractions
 import numpy as np
 import pytest
 
-from mlkit._validation import as_float_array, finite_float, positive_int
+from mlkit._validation import as_float_array, class_labels, finite_float, positive_int
 
 
 @pytest.mark.parametrize("value, expected", [
@@ -109,3 +109,84 @@ def test_positive_int_rejects_zero_and_negatives_with_value_error(value):
 def test_positive_int_rejects_non_integers_with_type_error(value):
     with pytest.raises(TypeError, match="units must be an integer"):
         positive_int(value, "units")
+
+
+# ----------------------------------------------------------------------------
+# class_labels
+# ----------------------------------------------------------------------------
+@pytest.mark.parametrize("labels", [
+    [0, 2, 1], np.array([0, 2, 1], dtype=np.int8), np.array([0, 2, 1], dtype=np.uint64),
+    np.array([0.0, 2.0, 1.0]), np.array([0, 2, 1], dtype=np.float32), (0, 2, 1),
+], ids=["list", "int8", "uint64", "float64", "float32", "tuple"])
+def test_class_labels_accepts_integers_and_whole_floats(labels):
+    result = class_labels(labels, 3)
+    np.testing.assert_array_equal(result, [0, 2, 1])
+    assert result.dtype == np.intp and result.shape == (3,)
+
+
+def test_class_labels_returns_a_new_array():
+    labels = np.array([0, 1], dtype=np.intp)
+    result = class_labels(labels, 2)
+    assert result is not labels and not np.shares_memory(result, labels)
+
+
+def test_class_labels_allows_an_empty_array():
+    result = class_labels(np.array([], dtype=int), 4)
+    assert result.shape == (0,) and result.dtype == np.intp
+
+
+def test_class_labels_boundary_values():
+    np.testing.assert_array_equal(class_labels([0, 9], 10), [0, 9])
+    np.testing.assert_array_equal(class_labels([0, 0], 1), [0, 0])
+
+
+@pytest.mark.parametrize("labels, dtype_name", [
+    ([True, False], "bool"), (["0", "1"], "<U1"), ([1 + 0j], "complex128"), ([None, 1], "object"),
+], ids=["bool", "str", "complex", "object"])
+def test_class_labels_rejects_non_numbers(labels, dtype_name):
+    with pytest.raises(TypeError, match=f"labels must be integers, got an array of dtype {dtype_name}"):
+        class_labels(labels, 3)
+
+
+@pytest.mark.parametrize("labels, shape", [(1, "()"), ([[0, 1]], "\\(1, 2\\)"), ([[0], [1]], "\\(2, 1\\)")],
+                         ids=["scalar", "row", "column"])
+def test_class_labels_must_be_one_dimensional(labels, shape):
+    with pytest.raises(ValueError, match=f"labels must have shape \\(N,\\), got {shape}"):
+        class_labels(labels, 3)
+
+
+@pytest.mark.parametrize("bad", [0.5, 1.000001, np.nan, np.inf, -np.inf], ids=str)
+def test_class_labels_rejects_values_that_are_not_whole_numbers(bad):
+    with pytest.raises(ValueError, match="labels must be whole numbers"):
+        class_labels([0.0, bad], 3)
+
+
+@pytest.mark.parametrize("labels, message", [
+    ([0, 3], "\\[0, 3\\), got values in \\[0, 3\\]"),
+    ([-1, 2], "got values in \\[-1, 2\\]"),
+    ([5.0], "got values in \\[5.0, 5.0\\]"),
+    (np.array([2**63], dtype=np.uint64), "labels must be in"),
+], ids=["equal_to_k", "negative", "float_above", "huge_unsigned"])
+def test_class_labels_must_be_in_range(labels, message):
+    with pytest.raises(ValueError, match=message):
+        class_labels(labels, 3)
+
+
+def test_class_labels_uses_the_given_name_in_messages():
+    with pytest.raises(ValueError, match="y_true must be in"):
+        class_labels([7], 3, name="y_true")
+    with pytest.raises(TypeError, match="y_true must be integers"):
+        class_labels([True], 3, name="y_true")
+
+
+@pytest.mark.parametrize("n_classes, error", [(0, ValueError), (-2, ValueError), (2.0, TypeError), (True, TypeError)])
+def test_class_labels_checks_n_classes(n_classes, error):
+    with pytest.raises(error, match="n_classes"):
+        class_labels([0], n_classes)
+
+
+def test_class_labels_does_not_modify_its_argument():
+    labels = np.array([2.0, 0.0])
+    labels.flags.writeable = False
+    class_labels(labels, 3)
+    np.testing.assert_array_equal(labels, [2.0, 0.0])

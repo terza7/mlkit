@@ -1,0 +1,228 @@
+% Documents src/mlkit/data.py and class_labels in src/mlkit/_validation.py.
+\section{Data utilities (\texttt{data.py})}
+\label{sec:data}
+
+\subsection{Idea of the file}
+
+The network, the loss and the optimizer can learn. This file decides
+\emph{which data} they see at each step. It contains three functions:\par
+% Ragged right: the long signatures cannot be hyphenated.
+\begingroup
+\raggedright
+\begin{itemize}
+  \item \texttt{one\_hot(labels, n\_classes)} encodes class labels as rows of
+        zeros with a single one, the targets of the categorical
+        cross-entropy;
+  \item \texttt{train\_test\_split(X, y, test\_fraction, random\_generator=...)}:
+        shuffles the rows, then splits them into a training and a test set;
+  \item \texttt{iterate\_minibatches(X, y, batch\_size, random\_generator=...)}:
+        one epoch, the rows in batches of \code{batch_size}, in a new
+        random order on every call.
+\end{itemize}
+\endgroup
+A training run then reads
+\begin{verbatim}
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, 0.2, random_generator=rng)
+for epoch in range(n_epochs):
+    for X_batch, y_batch in iterate_minibatches(X_train, y_train, 64,
+                                                random_generator=rng):
+        output = network.forward(X_batch, training=True)
+        network.backward(loss.gradient(y_batch, output))
+        optimizer.step()
+\end{verbatim}
+
+\subsection{One-hot encoding}
+\label{sec:one-hot}
+
+A classifier with $K$ classes outputs a probability vector $p \in \R^K$; the
+categorical cross-entropy (Section~\ref{sec:crossentropy}) compares it with a
+target vector $y$ of the same length. For a sample of class $c$ the target is
+the unit vector $e_c$:
+\[
+  \mathrm{onehot}(c) = e_c, \qquad (e_c)_k = [k = c],
+\]
+e.g.\ $\mathrm{onehot}(2) = (0, 0, 1)$ for $K = 3$. Since
+$\sum_k (e_c)_k \ln p_k = \ln p_c$, the cross-entropy with one-hot targets
+equals the sparse cross-entropy with the labels themselves; a test checks
+this identity.
+
+\paragraph{Implementation.} Row $c$ of the identity matrix $I_K$ is $e_c$.
+Indexing $I_K$ with the label array picks one row per sample, so
+\code{np.eye(K)[labels]} is the whole encoding, a new array of shape
+$(N, K)$.
+
+\paragraph{Labels.} The labels are checked by \code{class_labels} in
+\code{_validation.py}, the same rules as in the sparse cross-entropy:
+integers or whole floats (\texttt{3.0}), one dimension, values in $[0, K)$.
+Booleans are rejected, because \texttt{True} is not a class index. The
+function returns a new array of the platform index type (\code{np.intp}).
+An empty label array is allowed and gives shape $(0, K)$.
+
+\subsection{Training and test set}
+\label{sec:train-test}
+
+A model is trained to make the loss small on the training data. What we
+want, however, is a small error on data it has \emph{not} seen: a network
+with enough parameters can memorize its training set, and its training error
+then says nothing about new data. A held-out \emph{test set}, never used for
+training, estimates this \emph{generalization} error.
+
+\paragraph{The split.} One random permutation $\pi$ of $\{0, \dots, N-1\}$ is
+drawn; the first $n_{\text{test}}$ indices of $\pi$ form the test set, the
+rest the training set. The same indices are applied to $X$ and $y$, so a row
+and its target stay together. Shuffling matters because data sets are often
+sorted (e.g.\ by class or by date). Without it, the test set would contain only
+the last classes.
+
+\paragraph{Size.} The test set gets
+\[
+  n_{\text{test}} = \bigl\lceil f N \bigr\rceil
+\]
+rows for the fraction $f \in (0, 1)$. For $N \ge 1$ this is at least $1$.
+If it is $N$ (one row, or $f$ close to $1$), the training set would be empty
+and the function raises \code{ValueError}.
+
+\paragraph{Floating-point rounding.} The product $fN$ is computed in floating
+point and can land just above a whole number:
+\[
+  0.28 \cdot 25 = 7.000000000000001 \quad\text{in float64},
+\]
+so the naive $\lceil fN\rceil$ gives $8$ test rows instead of $7$. Among all
+fractions $f = k/N$ with $N \le 200$, this happens 599 times. The
+implementation therefore computes
+\[
+  n_{\text{test}} = \bigl\lceil f N (1 - \tau) \bigr\rceil,
+  \qquad \tau = 10^{-12}.
+\]
+\begin{itemize}
+  \item If $fN$ is mathematically an integer $k$, the computed product
+        differs from $k$ by a relative error of order $\unitroundoff \approx
+        10^{-16}$. The factor $1 - \tau$ moves it below $k$, but by less than
+        $1$ as long as $k < 10^{12}$, so the ceiling is $k$.
+  \item If $fN$ is not an integer, say $f = p/q$ in lowest terms, then $fN$
+        exceeds the next lower integer by at least $1/q$. The shift
+        $fN\tau < N\tau$ is smaller than that whenever $Nq < 10^{12}$, which
+        holds for any fraction written with a few digits. The ceiling is then
+        unchanged.
+\end{itemize}
+The test suite checks every $k/N$ with $N < 120$, and the tolerance was also
+checked against exact rational arithmetic for decimal fractions with up to
+four digits and $N$ up to $10^8$.
+
+\subsection{Mini-batches}
+\label{sec:minibatches}
+
+\paragraph{An epoch is a permutation.} \code{iterate_minibatches} draws one
+permutation $\pi$ per call and cuts it into consecutive pieces of $B$
+indices. Every row is therefore in exactly one batch (sampling
+\emph{without} replacement), and there are
+\[
+  \Bigl\lceil \frac NB \Bigr\rceil \text{ batches}, \qquad
+  \Bigl\lfloor \frac NB \Bigr\rfloor \text{ with \texttt{drop\_last}},
+\]
+the last one of size $N - B\lfloor N/B\rfloor$ when $B$ does not divide $N$.
+For a uniformly random permutation, every row is equally likely to be in any
+position, so every batch is a uniformly random subset of size $B$. This is
+the assumption behind the unbiased batch gradient of
+Section~\ref{sec:sgd}. Each call draws a new permutation, so each epoch
+visits the data in a new order. A fixed order would repeat the same sequence
+of gradient steps in every epoch, and for sorted data every batch would hold
+a single class.
+
+\paragraph{The batches add up to the full gradient.} Let $B_1, \dots, B_J$ be
+the batches of one epoch with sizes $n_1, \dots, n_J$, and $L_b$ the mean
+loss on batch $b$. Because the loss is a mean over samples
+(Section~\ref{sec:loss-conventions}),
+\[
+  L = \frac1N\sum_{n=1}^N \ell_n
+    = \sum_{b=1}^J \frac{n_b}{N}\cdot\frac1{n_b}\sum_{n\in B_b}\ell_n
+    = \sum_{b=1}^J \frac{n_b}{N}\,L_b ,
+  \qquad
+  \nabla L = \sum_{b=1}^J \frac{n_b}{N}\,\nabla L_b .
+\]
+The weights $n_b/N$ matter when the last batch is smaller: the plain mean
+$\frac1J\sum_b\nabla L_b$ gives the samples of the small batch more weight
+and is \emph{not} the full gradient. Both facts are tested with a two-layer
+network.
+
+\paragraph{\texttt{drop\_last}.} With \code{drop_last=True} the last batch is
+skipped if it is incomplete. Every batch then has the same size, at the cost
+of not using up to $B - 1$ rows in an epoch. Because the order changes every
+epoch, these are different rows each time.
+
+\subsection{Design decisions}
+\label{sec:data-design}
+
+\paragraph{Arguments are checked when the function is called.} A Python
+function that contains \code{yield} is a \emph{generator function}: calling
+it runs none of its body, not even the checks, until the first
+\code{next()}. An invalid \code{batch_size} would then fail far from the call,
+or never if the iterator is never used. \code{iterate_minibatches} is
+therefore an ordinary function. It checks every argument, draws the
+permutation, and returns the generator \code{_batches}, which contains only the
+loop. Drawing the permutation at call time also makes the randomness
+predictable: two iterators created in a row get the first and the second
+permutation of the generator, whichever is consumed first. A call that fails
+draws nothing.
+
+\paragraph{Types.} $X$ is converted to float64, since it is the network input.
+$y$ keeps its dtype, because integer labels for the sparse cross-entropy must stay
+integers. $X$ and $y$ must have at least one dimension and the same number of
+rows. \code{batch_size} must be a positive integer, \code{drop_last} a
+\code{bool}, as \code{training} in \code{Network.forward}.
+
+\paragraph{Randomness.} The functions take an explicit
+\code{np.random.Generator}, required for the split and optional for the
+batches (no shuffling without it). A legacy \code{RandomState} or an int
+seed raise \code{TypeError}, with the same message as in \code{Dense} and the
+initializers. The global \code{np.random} state is never touched.
+
+\paragraph{Copies.} Indexing with an index array always copies in NumPy, so
+every returned array (split parts and batches) is new: changing a batch never
+changes the data. No argument is modified.
+
+\subsection{Tests}
+\label{sec:data-tests}
+
+The tests are in \code{tests/test_data.py}; \code{class_labels} is tested in
+\code{tests/test_validation.py}. Most tests use data whose first column is the
+row index and whose target is that same index, so the pairing of $X$ and $y$
+can be checked in every batch.
+
+% Ragged right: long test names break after "_" without stretching the lines.
+\begingroup
+\raggedright
+\begin{enumerate}
+  \item \emph{one\_hot:} a hand example, one $1$ per row at the label,
+        empty input, equality of the cross-entropy with one-hot targets and
+        the sparse cross-entropy, every invalid input:
+        \code{test_one_hot_matches_sparse_crossentropy}.
+  \item \emph{train\_test\_split:} sizes for twelve cases, every $k/N$ up to
+        $N = 120$, a partition with paired rows, exactly one permutation of
+        the generator, dtypes, multi-dimensional inputs, an empty training set
+        and every invalid argument:
+        \code{test_split_float_products_just_above_a_whole_number_are_not_rounded_up}.
+  \item \emph{iterate\_minibatches:} batch sizes with and without
+        \code{drop_last}, every row once per epoch and paired, a new order
+        every epoch, the order drawn at call time, nine invalid arguments
+        that raise before any \code{next()}, no randomness consumed by a
+        failed call:
+        \code{test_invalid_arguments_raise_immediately_without_iterating},
+        \code{test_the_order_is_drawn_when_the_function_is_called}.
+  \item \emph{No modification, no shared memory:} read-only arguments, and
+        outputs that never share memory with the inputs.
+  \item \emph{Link to training:} the weighted batch gradients add up to the
+        full gradient, while the plain mean does not:
+        \code{test_batch_gradients_weighted_by_batch_size_add_up_to_the_full_gradient}.
+\end{enumerate}
+\endgroup
+
+\paragraph{Mutation testing.} 36 bugs were injected into \code{data.py} and
+\code{class_labels}: the naive, floor or rounded test size, the test and
+training sets swapped, $y$ shuffled separately from $X$, no shuffling, the
+last batch lost, overlapping batches, \code{drop_last} ignored, views instead
+of copies, lazy validation through \code{yield from}, $y$ converted to float,
+every missing check, and others. Every one makes a test fail. A first
+version of the ``views'' mutation indexed with an index array again, which
+still copies; it was equivalent and was replaced by a real slice.
