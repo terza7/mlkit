@@ -1,4 +1,4 @@
-"""Tests of src/mlkit/optimizers.py (Optimizer, SGD).
+"""Tests of src/mlkit/optimizers.py (Optimizer, SGD, AdaGrad, RMSProp, Adam, AdamW).
 
 Sections:
     1. Construction: accepted and rejected parameter collections.
@@ -9,9 +9,11 @@ Sections:
     6. The subclass contract.
     7. Momentum: validation, the hand example, a reference implementation,
        state per parameter, schedules, stability limits and speed-up.
-    8. RMSProp and Adam: construction, read-only and validated hyperparameters.
-    9. RMSProp and Adam: the update rules, reference implementations, state,
-       atomicity, scale invariance, convergence and end to end.
+    8. Adaptive optimizers (AdaGrad, RMSProp, Adam, AdamW): construction,
+       read-only and validated hyperparameters.
+    9. Adaptive optimizers: the update rules, reference implementations,
+       state, atomicity, scale invariance, convergence and end to end;
+       AdaGrad's shrinking steps and AdamW's decoupled weight decay.
 """
 
 import numpy as np
@@ -21,7 +23,7 @@ from mlkit.losses import MSE, BinaryCrossentropy, CategoricalCrossentropy
 from mlkit.neural_network.activations import ReLU, Sigmoid, Softmax, Tanh
 from mlkit.neural_network.layers import Dense
 from mlkit.neural_network.network import Network
-from mlkit.optimizers import SGD, Adam, Optimizer, RMSProp
+from mlkit.optimizers import SGD, AdaGrad, Adam, AdamW, Optimizer, RMSProp
 from mlkit.parameter import Parameter
 
 
@@ -846,20 +848,30 @@ def test_xor_is_learned_faster_with_momentum(nesterov):
 
 
 # =============================================================================
-# 8. RMSProp and Adam: construction
+# 8. Adaptive optimizers: construction
 # =============================================================================
-ADAPTIVE = [RMSProp, Adam]
+ADAPTIVE = [AdaGrad, RMSProp, Adam, AdamW]
+# Tests whose expected values assume a step that depends on the gradient only:
+# AdamW's weight decay also moves a parameter whose gradient is 0.
+WITHOUT_DECAY = [AdaGrad, RMSProp, Adam]
+STATE = {AdaGrad: "_sums", RMSProp: "_averages", Adam: "_states", AdamW: "_states"}
 
 DEFAULTS = {
+    AdaGrad: {"learning_rate": 0.01, "epsilon": 1e-10},
     RMSProp: {"learning_rate": 0.01, "rho": 0.99, "epsilon": 1e-8},
     Adam: {"learning_rate": 0.001, "beta1": 0.9, "beta2": 0.999, "epsilon": 1e-8},
+    AdamW: {"learning_rate": 0.001, "beta1": 0.9, "beta2": 0.999, "epsilon": 1e-8, "weight_decay": 0.01},
 }
 
-# (class, hyperparameter, kind): "positive" means finite and > 0, "decay" means [0, 1).
+# (class, hyperparameter, kind): "positive" means finite and > 0, "decay" means [0, 1),
+# "non-negative" means finite and >= 0.
 HYPERPARAMETERS = [
+    (AdaGrad, "learning_rate", "positive"), (AdaGrad, "epsilon", "positive"),
     (RMSProp, "learning_rate", "positive"), (RMSProp, "rho", "decay"), (RMSProp, "epsilon", "positive"),
     (Adam, "learning_rate", "positive"), (Adam, "beta1", "decay"), (Adam, "beta2", "decay"),
     (Adam, "epsilon", "positive"),
+    (AdamW, "learning_rate", "positive"), (AdamW, "beta1", "decay"), (AdamW, "beta2", "decay"),
+    (AdamW, "epsilon", "positive"), (AdamW, "weight_decay", "non-negative"),
 ]
 
 INVALID = {
@@ -867,6 +879,8 @@ INVALID = {
                  (-0.0, ValueError, "must be positive")],
     "decay": [(1, ValueError, r"must be in \[0, 1\), got 1.0"), (1.5, ValueError, r"must be in \[0, 1\)"),
               (-0.1, ValueError, r"must be in \[0, 1\)")],
+    "non-negative": [(-1e-3, ValueError, "must be non-negative, got -0.001"),
+                     (-1, ValueError, "must be non-negative")],
 }
 INVALID_ANY = [(float("nan"), ValueError, "must be finite"), (float("inf"), ValueError, "must be finite"),
                (True, TypeError, "must be a real number"), ("0.1", TypeError, "must be a real number"),
@@ -927,19 +941,24 @@ def test_adaptive_parameters_are_checked_first(cls):
 
 
 @pytest.mark.parametrize("cls, names", [
+    (AdaGrad, ["learning_rate", "epsilon"]),
     (RMSProp, ["learning_rate", "rho", "epsilon"]),
     (Adam, ["learning_rate", "beta1", "beta2", "epsilon"]),
+    (AdamW, ["learning_rate", "beta1", "beta2", "epsilon", "weight_decay"]),
 ])
 def test_hyperparameters_are_checked_in_the_order_of_the_arguments(cls, names):
-    bad = {"learning_rate": -1.0, "rho": 2.0, "beta1": 2.0, "beta2": 2.0, "epsilon": -1.0}
+    bad = {"learning_rate": -1.0, "rho": 2.0, "beta1": 2.0, "beta2": 2.0, "epsilon": -1.0, "weight_decay": -1.0}
     for i, name in enumerate(names):
         with pytest.raises(ValueError, match=f"^{name} "):
             cls([Parameter([1.0], "w")], **{n: bad[n] for n in names[i:]})
 
 
 @pytest.mark.parametrize("cls, expected", [
+    (AdaGrad, "AdaGrad(learning_rate=0.01, epsilon=1e-10, n_parameters=2)"),
     (RMSProp, "RMSProp(learning_rate=0.01, rho=0.99, epsilon=1e-08, n_parameters=2)"),
     (Adam, "Adam(learning_rate=0.001, beta1=0.9, beta2=0.999, epsilon=1e-08, n_parameters=2)"),
+    (AdamW, "AdamW(learning_rate=0.001, beta1=0.9, beta2=0.999, epsilon=1e-08, "
+            "weight_decay=0.01, n_parameters=2)"),
 ])
 def test_adaptive_repr(cls, expected):
     assert repr(cls([Parameter([1.0], "a"), Parameter([2.0], "b")])) == expected
@@ -954,9 +973,29 @@ def test_adaptive_step_needs_every_gradient(cls):
     assert a.value[0] == 1.0 and b.value[0] == 2.0
 
 
+@pytest.mark.parametrize("zero", [0, 0.0, -0.0, np.float64(0.0)])
+def test_adamw_accepts_zero_weight_decay(zero):
+    assert AdamW([Parameter([1.0], "w")], weight_decay=zero).weight_decay == 0.0
+
+
+def test_adamw_is_an_adam():
+    assert isinstance(AdamW([Parameter([1.0], "w")]), Adam)
+
+
 # =============================================================================
-# 9. RMSProp and Adam: the update rules
+# 9. Adaptive optimizers: the update rules
 # =============================================================================
+def reference_adagrad(values, gradients, learning_rates, epsilon):
+    """Textbook AdaGrad (Duchi et al., diagonal version) with zero-initialized sums."""
+    values = [np.array(v, dtype=float) for v in values]
+    sums = [np.zeros_like(v) for v in values]
+    for step_gradients, eta in zip(gradients, learning_rates):
+        for i, g in enumerate(step_gradients):
+            sums[i] = sums[i] + g * g
+            values[i] = values[i] - eta * g / (np.sqrt(sums[i]) + epsilon)
+    return values
+
+
 def reference_rmsprop(values, gradients, learning_rates, rho, epsilon):
     """Textbook RMSProp with zero-initialized averages, written independently."""
     values = [np.array(v, dtype=float) for v in values]
@@ -968,8 +1007,12 @@ def reference_rmsprop(values, gradients, learning_rates, rho, epsilon):
     return values
 
 
-def reference_adam(values, gradients, learning_rates, beta1, beta2, epsilon):
-    """Textbook Adam (Kingma and Ba, Algorithm 1) with one global step count."""
+def reference_adam(values, gradients, learning_rates, beta1, beta2, epsilon, weight_decay=0.0):
+    """Textbook Adam (Kingma and Ba, Algorithm 1) with one global step count.
+
+    With weight_decay > 0 it is AdamW (Loshchilov and Hutter, Algorithm 2 with
+    the PyTorch convention): the decay of the old value is added to the step.
+    """
     values = [np.array(v, dtype=float) for v in values]
     first = [np.zeros_like(v) for v in values]
     second = [np.zeros_like(v) for v in values]
@@ -979,7 +1022,7 @@ def reference_adam(values, gradients, learning_rates, beta1, beta2, epsilon):
             second[i] = beta2 * second[i] + (1 - beta2) * g * g
             m_hat = first[i] / (1 - beta1**t)
             s_hat = second[i] / (1 - beta2**t)
-            values[i] = values[i] - eta * m_hat / (np.sqrt(s_hat) + epsilon)
+            values[i] = values[i] - eta * (m_hat / (np.sqrt(s_hat) + epsilon) + weight_decay * values[i])
     return values
 
 
@@ -1008,6 +1051,39 @@ def run_constant(cls, grad, steps=3, **kwargs):
         optimizer.step()
         trajectory.append(parameter.value[0])
     return trajectory
+
+
+def test_adagrad_hand_example():
+    """eta = 0.01, g = 1: s = 1, 2, 3, so the steps are 0.01 / sqrt(t)."""
+    expected = np.cumsum([-0.01 / (np.sqrt(t) + 1e-10) for t in [1, 2, 3]])
+    np.testing.assert_allclose(run_constant(AdaGrad, 1.0), expected, rtol=1e-13)
+    np.testing.assert_allclose(run_constant(AdaGrad, 1.0), [-0.01, -0.0170710678, -0.0228445705], rtol=1e-9)
+
+
+def test_adagrad_first_step_is_the_learning_rate_in_every_element():
+    grad = np.array([1e-4, -3.0, 250.0, 0.5])
+    parameter = parameter_with_grad(np.zeros(4), grad)
+    AdaGrad([parameter], learning_rate=0.01).step()
+    np.testing.assert_allclose(parameter.value, -0.01 * grad / (np.abs(grad) + 1e-10), rtol=1e-12)
+
+
+def test_adagrad_steps_shrink_as_one_over_sqrt_t_and_never_recover():
+    """The sum never forgets: steps keep shrinking, and after large gradients small ones
+    move the parameter far less than in RMSProp, whose average forgets them."""
+    trajectory = run_constant(AdaGrad, -3.0, steps=100, learning_rate=0.1, epsilon=1e-300)
+    steps = np.diff([0.0] + trajectory)
+    np.testing.assert_allclose(steps, 0.1 / np.sqrt(np.arange(1, 101)), rtol=1e-12)
+
+    def last_step(cls, **kwargs):
+        parameter = Parameter([0.0], "w")
+        optimizer = cls([parameter], learning_rate=0.1, **kwargs)
+        run_optimizer(optimizer, [parameter], [[[100.0]]] * 50 + [[[1.0]]] * 500)
+        before = parameter.value[0]
+        run_optimizer(optimizer, [parameter], [[[1.0]]])
+        return before - parameter.value[0]
+
+    assert last_step(AdaGrad) < 1e-3                       # 0.1 * 1 / sqrt(50 * 100**2 + 501)
+    assert last_step(RMSProp, rho=0.9) == pytest.approx(0.1, rel=1e-6)
 
 
 def test_rmsprop_hand_example():
@@ -1039,6 +1115,72 @@ def test_adam_first_step_is_the_learning_rate_in_every_element():
     parameter = parameter_with_grad(np.zeros(4), grad)
     Adam([parameter], learning_rate=0.01).step()
     np.testing.assert_allclose(parameter.value, -0.01 * grad / (np.abs(grad) + 1e-8), rtol=1e-12)
+
+
+def test_adamw_hand_example_pure_decay():
+    """g = 0: the Adam step is 0, so theta <- theta * (1 - eta * lambda)."""
+    parameter = Parameter([1.0], "w")
+    optimizer = AdamW([parameter], learning_rate=0.1, weight_decay=0.5)
+    trajectory = []
+    for _ in range(3):
+        parameter.grad = [0.0]
+        optimizer.step()
+        trajectory.append(parameter.value[0])
+    np.testing.assert_allclose(trajectory, [0.95, 0.9025, 0.857375], rtol=1e-15)
+
+
+def test_adamw_decays_the_old_value_in_the_same_step():
+    """theta = 1, g = 2, eta = 0.1, lambda = 0.5: 1 - 0.1 * (1 + 0.5 * 1) = 0.85.
+    Decaying the value after the Adam step would give 0.9 * 0.95 = 0.855."""
+    parameter = parameter_with_grad([1.0], [2.0])
+    AdamW([parameter], learning_rate=0.1, weight_decay=0.5, epsilon=1e-300).step()
+    assert parameter.value[0] == pytest.approx(0.85, rel=1e-15)
+
+
+def test_adamw_decay_does_not_depend_on_the_gradient():
+    """Decoupled: every element shrinks by the same fraction, while the Adam step is about eta
+    whatever the gradient. L2 in the gradient would be divided by sqrt(s_hat) instead."""
+    values = np.array([2.0, 2.0, 2.0])
+    grad = np.array([1e-3, 1.0, 1e3])
+    decayed, plain = parameter_with_grad(values, grad), parameter_with_grad(values, grad)
+    AdamW([decayed], learning_rate=0.1, weight_decay=0.2).step()
+    Adam([plain], learning_rate=0.1).step()
+    np.testing.assert_allclose(plain.value - decayed.value, 0.1 * 0.2 * values, rtol=1e-12)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_adamw_with_zero_weight_decay_is_exactly_adam(seed):
+    start, gradients = random_problem(seed)
+    trajectories = []
+    for cls, kwargs in [(Adam, {}), (AdamW, {"weight_decay": 0.0})]:
+        parameters = [Parameter(v, f"p{i}") for i, v in enumerate(start)]
+        run_optimizer(cls(parameters, learning_rate=0.01, **kwargs), parameters, gradients)
+        trajectories.append([p.value for p in parameters])
+    for a, b in zip(*trajectories):
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_adagrad_matches_a_reference_implementation(seed):
+    start, gradients = random_problem(seed)
+    learning_rates = [0.01] * 6 + [0.003] * 6
+    parameters = [Parameter(v, f"p{i}") for i, v in enumerate(start)]
+    run_optimizer(AdaGrad(parameters, epsilon=1e-6), parameters, gradients, learning_rates)
+    for parameter, value in zip(parameters, reference_adagrad(start, gradients, learning_rates, 1e-6)):
+        np.testing.assert_allclose(parameter.value, value, rtol=1e-13, atol=1e-15)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("weight_decay", [0.01, 0.5])
+def test_adamw_matches_a_reference_implementation(seed, weight_decay):
+    start, gradients = random_problem(seed)
+    learning_rates = [0.01] * 6 + [0.003] * 6
+    parameters = [Parameter(v, f"p{i}") for i, v in enumerate(start)]
+    optimizer = AdamW(parameters, beta1=0.8, beta2=0.95, epsilon=1e-6, weight_decay=weight_decay)
+    run_optimizer(optimizer, parameters, gradients, learning_rates)
+    expected = reference_adam(start, gradients, learning_rates, 0.8, 0.95, 1e-6, weight_decay)
+    for parameter, value in zip(parameters, expected):
+        np.testing.assert_allclose(parameter.value, value, rtol=1e-13, atol=1e-15)
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
@@ -1080,7 +1222,7 @@ def test_scaling_the_gradients_does_not_change_the_steps(cls, scale):
         np.testing.assert_allclose(a, b, rtol=1e-12)
 
 
-@pytest.mark.parametrize("cls", ADAPTIVE)
+@pytest.mark.parametrize("cls", WITHOUT_DECAY)
 def test_a_zero_gradient_gives_a_zero_step_thanks_to_epsilon(cls):
     parameter = parameter_with_grad([1.0, 2.0], [0.0, 1.0])
     optimizer = cls([parameter])
@@ -1094,7 +1236,7 @@ def test_a_zero_gradient_gives_a_zero_step_thanks_to_epsilon(cls):
 def test_epsilon_is_added_outside_the_square_root(cls):
     """A tiny gradient with a large epsilon: the step is about eta * g / epsilon (PyTorch)."""
     trajectory = run_constant(cls, 1e-6, steps=1, learning_rate=1.0, epsilon=1.0)
-    root = 1e-6 if cls is Adam else np.sqrt(0.01) * 1e-6       # sqrt(s_hat) or sqrt(s)
+    root = np.sqrt(0.01) * 1e-6 if cls is RMSProp else 1e-6    # sqrt(s), or sqrt(s_hat) = |g|
     assert trajectory[0] == pytest.approx(-1e-6 / (root + 1.0), rel=1e-12)
 
 
@@ -1109,7 +1251,7 @@ def test_each_parameter_has_its_own_state(cls):
     np.testing.assert_array_equal(b.value, alone.value)
 
 
-@pytest.mark.parametrize("cls", ADAPTIVE)
+@pytest.mark.parametrize("cls", WITHOUT_DECAY)
 def test_two_optimizers_on_the_same_parameter_keep_separate_states(cls):
     together = Parameter([0.0], "w")
     first, second = cls([together]), cls([together])
@@ -1121,7 +1263,7 @@ def test_two_optimizers_on_the_same_parameter_keep_separate_states(cls):
     assert together.value[0] == 2 * single
 
 
-@pytest.mark.parametrize("cls, state", [(RMSProp, "_averages"), (Adam, "_states")])
+@pytest.mark.parametrize("cls, state", STATE.items())
 def test_state_is_created_lazily(cls, state):
     parameter = parameter_with_grad([1.0], [1.0])
     optimizer = cls([parameter])
@@ -1130,9 +1272,10 @@ def test_state_is_created_lazily(cls, state):
     assert list(getattr(optimizer, state)) == [parameter]
 
 
-def test_adam_counts_steps_per_parameter():
+@pytest.mark.parametrize("cls", [Adam, AdamW])
+def test_adam_counts_steps_per_parameter(cls):
     parameter = parameter_with_grad([1.0], [1.0])
-    optimizer = Adam([parameter])
+    optimizer = cls([parameter])
     for expected in [1, 2, 3]:
         optimizer.step()
         parameter.grad = [1.0]
@@ -1142,18 +1285,24 @@ def test_adam_counts_steps_per_parameter():
 @pytest.mark.parametrize("cls", ADAPTIVE)
 def test_a_failed_update_leaves_value_and_state_unchanged(cls):
     """The overflow happens in the assignment, after the new state has been computed."""
-    parameter = parameter_with_grad([-1e308], [1.0])
+    parameter = parameter_with_grad([-1.7e308], [1.0])
     optimizer = cls([parameter], learning_rate=1.0)
     optimizer.step()
-    state_name = "_averages" if cls is RMSProp else "_states"
+    state_name = STATE[cls]
     before = getattr(optimizer, state_name)[parameter]
+    # Copies as well: the same object could still have been modified in place.
+    before_copy = [np.copy(x) for x in before] if isinstance(before, tuple) else np.copy(before)
     value = parameter.value
     optimizer.learning_rate = 1e308
     parameter.grad = [1.0]
     with np.errstate(over="raise"), pytest.raises(FloatingPointError):
         optimizer.step()
     assert parameter.value is value
-    assert getattr(optimizer, state_name)[parameter] is before
+    after = getattr(optimizer, state_name)[parameter]
+    assert after is before
+    for a, b in zip(after if isinstance(after, tuple) else [after],
+                    before_copy if isinstance(before, tuple) else [before_copy]):
+        np.testing.assert_array_equal(a, b)
 
 
 @pytest.mark.parametrize("cls", ADAPTIVE)
@@ -1191,7 +1340,7 @@ def steps_on_quadratic(cls, curvatures, tolerance=1e-6, max_steps=20000, **kwarg
     return None
 
 
-@pytest.mark.parametrize("cls, learning_rate", [(Adam, 0.05), (RMSProp, 0.01)])
+@pytest.mark.parametrize("cls, learning_rate", [(AdaGrad, 0.3), (Adam, 0.05), (RMSProp, 0.01), (AdamW, 0.05)])
 def test_convergence_does_not_depend_on_the_condition_number(cls, learning_rate):
     """Each coordinate is scaled by its own gradient size, so curvatures 1, 100 and 10^4
     need the same number of steps; plain SGD needs about kappa times more."""
@@ -1202,8 +1351,10 @@ def test_convergence_does_not_depend_on_the_condition_number(cls, learning_rate)
 
 
 @pytest.mark.parametrize("cls, kwargs", [
+    (AdaGrad, {"learning_rate": 0.01}),
     (RMSProp, {"learning_rate": 0.01, "rho": 0.9}),
     (Adam, {"learning_rate": 0.01, "beta1": 0.8, "beta2": 0.95}),
+    (AdamW, {"learning_rate": 0.01, "beta1": 0.8, "beta2": 0.95, "weight_decay": 0.3}),
 ])
 def test_training_a_network_equals_the_reference(cls, kwargs):
     def build():
@@ -1219,19 +1370,24 @@ def test_training_a_network_equals_the_reference(cls, kwargs):
         by_hand.backward(MSE().gradient(Y, by_hand.forward(X)))
         for (m, s), parameter in zip(state, by_hand.parameters):
             g = parameter.grad
-            if cls is RMSProp:
+            if cls is AdaGrad:
+                s[:] = s + g * g
+                step = g / (np.sqrt(s) + 1e-10)
+            elif cls is RMSProp:
                 s[:] = 0.9 * s + 0.1 * g * g
                 step = g / (np.sqrt(s) + 1e-8)
             else:
                 m[:] = 0.8 * m + 0.2 * g
                 s[:] = 0.95 * s + 0.05 * g * g
                 step = (m / (1 - 0.8**t)) / (np.sqrt(s / (1 - 0.95**t)) + 1e-8)
+                if cls is AdamW:
+                    step = step + 0.3 * parameter.value
             parameter.value = parameter.value - 0.01 * step
     for a, b in zip(network.parameters, by_hand.parameters):
         np.testing.assert_allclose(a.value, b.value, rtol=1e-12, atol=1e-14)
 
 
-@pytest.mark.parametrize("cls, learning_rate", [(Adam, 0.05), (RMSProp, 0.01)])
+@pytest.mark.parametrize("cls, learning_rate", [(AdaGrad, 0.3), (Adam, 0.05), (RMSProp, 0.01), (AdamW, 0.05)])
 def test_xor_is_learned_faster_than_with_plain_sgd(cls, learning_rate):
     def loss_after(optimizer_class, **kwargs):
         g = rng(0)

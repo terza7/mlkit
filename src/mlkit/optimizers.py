@@ -13,7 +13,7 @@ None after the update, so a second ``step()`` without a new ``backward()``
 raises RuntimeError instead of silently applying the same gradient twice.
 
 Optimizers: `SGD` (optionally with momentum or Nesterov momentum),
-`RMSProp` and `Adam`.
+`AdaGrad`, `RMSProp`, `Adam` and `AdamW`.
 
 Adding an optimizer: subclass `Optimizer` and implement `_update`. The
 public `step` does the checks, so subclasses contain only the update rule.
@@ -276,6 +276,83 @@ class SGD(Optimizer):
         return text + f", n_parameters={len(self.parameters)})"
 
 
+class AdaGrad(Optimizer):
+    """AdaGrad: divide each step by the root of the sum of all squared gradients.
+
+    Every parameter has a sum s of its squared gradients (element by element,
+    zero at the start):
+
+        s     <- s + g**2
+        theta <- theta - learning_rate * g / (sqrt(s) + epsilon)
+
+    Elements whose gradients have been large take small steps, rarely
+    active elements (sparse features) keep large ones. Because s only grows,
+    the step of every element shrinks forever: with a constant gradient it
+    is learning_rate / sqrt(t) in step t. This is good for convex problems
+    and sparse data, but in a long neural-network training it can stop
+    learning too early; RMSProp replaces the sum by a decaying average.
+
+    The first step is learning_rate in every element (s = g**2, so the step
+    is learning_rate * g / |g|), whatever the scale of the gradient.
+
+    Args:
+        parameters (iterable of Parameter): See `Optimizer`. Checked first.
+        learning_rate (float, optional): Step size eta > 0. Default 0.01.
+        epsilon (float, optional): Small positive number added to the root
+            of the sum. Default 1e-10, as in PyTorch.
+
+    Attributes:
+        learning_rate (float): Validated on every assignment, so a
+            learning-rate schedule can change it between steps.
+        epsilon (float): Read-only.
+
+    Raises:
+        TypeError: For invalid `parameters` (see `Optimizer`), or if
+            `learning_rate` or `epsilon` is not a real number.
+        ValueError: For invalid `parameters`, or if `learning_rate` or
+            `epsilon` is not finite or not positive.
+    """
+
+    def __init__(self, parameters, learning_rate=0.01, epsilon=1e-10):
+        super().__init__(parameters)
+        self.learning_rate = learning_rate   # through the validating setter
+        self._epsilon = _positive_float(epsilon, "epsilon")
+        # Parameter -> sum of squared gradients s, created lazily in _update.
+        self._sums = {}
+
+    @property
+    def learning_rate(self):
+        """float: Step size eta > 0."""
+        return self._learning_rate
+
+    @learning_rate.setter
+    def learning_rate(self, value):
+        self._learning_rate = _positive_float(value, "learning_rate")
+
+    @property
+    def epsilon(self):
+        """float: Added to the root of the sum (read-only)."""
+        return self._epsilon
+
+    def _update(self, parameter):
+        """Apply one AdaGrad step to `parameter` (assignment, not in place).
+
+        The sum is stored only after the new value has been assigned, so an
+        update that raises leaves both unchanged.
+        """
+        grad = parameter.grad
+        total = self._sums.get(parameter)
+        # First step: s = 0 + g**2, without a zero array. Never `+=`: that
+        # would modify the stored array in place.
+        total = grad**2 if total is None else total + grad**2
+        parameter.value = parameter.value - self.learning_rate * grad / (np.sqrt(total) + self.epsilon)
+        self._sums[parameter] = total
+
+    def __repr__(self):
+        return (f"AdaGrad(learning_rate={self.learning_rate}, epsilon={self.epsilon}, "
+                f"n_parameters={len(self.parameters)})")
+
+
 class RMSProp(Optimizer):
     """RMSProp: divide each step by a running root mean square of the gradient.
 
@@ -450,11 +527,13 @@ class Adam(Optimizer):
         """float: Added to the root of the second moment (read-only)."""
         return self._epsilon
 
-    def _update(self, parameter):
-        """Apply one Adam step to `parameter` (assignment, not in place).
+    def _direction(self, parameter):
+        """Return ``(direction, state)`` for one Adam step; changes nothing.
 
-        The state (m, s, t) is stored only after the new value has been
-        assigned, so an update that raises leaves both unchanged.
+        The step is ``learning_rate * direction``; `state` is the new
+        (m, s, t). The caller assigns the value and only then stores the
+        state, so an update that raises leaves both unchanged. Shared with
+        `AdamW`, which adds its decay to the same direction.
         """
         grad = parameter.grad
         state = self._states.get(parameter)
@@ -467,10 +546,85 @@ class Adam(Optimizer):
             m, s, t = self.beta1 * m + new_m, self.beta2 * s + new_s, t + 1
         m_hat = m / (1 - self.beta1**t)
         s_hat = s / (1 - self.beta2**t)
-        parameter.value = parameter.value - self.learning_rate * m_hat / (np.sqrt(s_hat) + self.epsilon)
-        self._states[parameter] = (m, s, t)
+        return m_hat / (np.sqrt(s_hat) + self.epsilon), (m, s, t)
+
+    def _update(self, parameter):
+        """Apply one Adam step to `parameter` (assignment, not in place)."""
+        direction, state = self._direction(parameter)
+        parameter.value = parameter.value - self.learning_rate * direction
+        self._states[parameter] = state
 
     def __repr__(self):
         return (f"Adam(learning_rate={self.learning_rate}, beta1={self.beta1}, "
                 f"beta2={self.beta2}, epsilon={self.epsilon}, "
                 f"n_parameters={len(self.parameters)})")
+
+
+class AdamW(Adam):
+    """AdamW: Adam with decoupled weight decay.
+
+    The Adam step plus a pull of every parameter towards zero, both computed
+    from the old value and applied in one assignment:
+
+        theta <- theta - learning_rate * (adam_direction + weight_decay * theta)
+
+    where adam_direction = m_hat / (sqrt(s_hat) + epsilon) is computed exactly
+    as in `Adam`. With weight_decay = 0 this is Adam.
+
+    Why not L2 regularization in the gradient: adding weight_decay * theta to
+    g sends it through Adam's averages and divides it by sqrt(s_hat), so
+    parameters with large gradients would be regularized less. Decoupled
+    decay shrinks every parameter by the same fraction learning_rate *
+    weight_decay per step, independent of its gradient (Loshchilov and
+    Hutter). Same convention as PyTorch (decay multiplied by learning_rate).
+
+    Known limit: the decay applies to every parameter given, biases
+    included. Excluding biases needs parameter groups, which come with the
+    PyTorch-style API.
+
+    Args:
+        parameters (iterable of Parameter): See `Optimizer`. Checked first.
+        learning_rate, beta1, beta2, epsilon: See `Adam`.
+        weight_decay (float, optional): lambda >= 0. Default 0.01, as in
+            PyTorch.
+
+    Attributes:
+        learning_rate (float): Validated on every assignment.
+        beta1, beta2, epsilon (float): Read-only, see `Adam`.
+        weight_decay (float): Read-only.
+
+    Raises:
+        TypeError: As `Adam`, or if `weight_decay` is not a real number.
+        ValueError: As `Adam`, or if `weight_decay` is not finite or
+            negative.
+    """
+
+    def __init__(self, parameters, learning_rate=0.001, beta1=0.9, beta2=0.999, epsilon=1e-8,
+                 weight_decay=0.01):
+        super().__init__(parameters, learning_rate, beta1, beta2, epsilon)
+        value = finite_float(weight_decay, "weight_decay")
+        # 0 is allowed: it is exactly Adam.
+        if value < 0:
+            raise ValueError(f"weight_decay must be non-negative, got {value}")
+        self._weight_decay = value
+
+    @property
+    def weight_decay(self):
+        """float: Decay rate lambda >= 0 (read-only)."""
+        return self._weight_decay
+
+    def _update(self, parameter):
+        """Apply one AdamW step to `parameter` (assignment, not in place).
+
+        The decay is computed from the old value, in the same assignment as
+        the Adam step; the state is stored only after the assignment.
+        """
+        direction, state = self._direction(parameter)
+        parameter.value = parameter.value - self.learning_rate * (
+            direction + self.weight_decay * parameter.value)
+        self._states[parameter] = state
+
+    def __repr__(self):
+        return (f"AdamW(learning_rate={self.learning_rate}, beta1={self.beta1}, "
+                f"beta2={self.beta2}, epsilon={self.epsilon}, "
+                f"weight_decay={self.weight_decay}, n_parameters={len(self.parameters)})")

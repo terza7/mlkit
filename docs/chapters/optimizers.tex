@@ -14,8 +14,8 @@ optimizer.step()
 \end{verbatim}
 The file \code{src/mlkit/optimizers.py} contains the base class
 \code{Optimizer}, \code{SGD}, plain or with (Nesterov) momentum
-(Section~\ref{sec:momentum}), and the adaptive optimizers \code{RMSProp} and
-\code{Adam} (Section~\ref{sec:adaptive}). They differ only in the update
+(Section~\ref{sec:momentum}), and the adaptive optimizers \code{AdaGrad},
+\code{RMSProp}, \code{Adam} and \code{AdamW} (Section~\ref{sec:adaptive}). They differ only in the update
 rule, so the base class
 follows the same template-method pattern as \code{Activation}
 (Section~\ref{sec:activations}) and \code{Loss}: the public \code{step}
@@ -226,6 +226,31 @@ Adaptive optimizers give every element its own step size: they divide the
 step by a running estimate of the size of that element's gradient. Below,
 $g^2$, $\sqrt{\cdot}$ and the division act element by element.
 
+\paragraph{AdaGrad.} \texttt{AdaGrad(parameters, learning\_rate, epsilon)}
+is the oldest of them. It keeps the \emph{sum} $s$ of all squared gradients,
+zero at the start:
+\begin{equation}
+  \label{eq:adagrad}
+  s \gets s + g^2,
+  \qquad
+  \theta \gets \theta - \eta\,\frac{g}{\sqrt{s} + \varepsilon} .
+\end{equation}
+Elements whose gradients have been large take small steps; elements that
+are rarely active (sparse features) keep large ones. The first step is
+$\eta\,g/|g| = \eta$ in every element, whatever the scale of $g$. Because
+$s$ only grows, every step is smaller than the one before when the
+gradients are of similar size: for a constant gradient $s_t = t\,g^2$ and
+the $t$-th step is exactly $\eta/\sqrt t$. The steps still add up to about
+$2\eta\sqrt t$, so any point can be reached in principle, but ever more
+slowly. Worse, the sum never forgets: after a phase of large gradients,
+small gradients move the parameter hardly at all. In the tests, 50 steps
+with $g = 100$ followed by 500 steps with $g = 1$ leave AdaGrad with steps
+below $10^{-3}$ for $\eta = 0.1$, while RMSProp is back at $\eta$. This is
+good for convex problems and sparse data, where the steps should shrink, and
+the reason why long neural-network trainings use RMSProp or Adam instead.
+The defaults are $\eta = 0.01$ and $\varepsilon = 10^{-10}$ (not $10^{-8}$
+as for the others), both as in PyTorch, so the results can be compared.
+
 \paragraph{RMSProp.} \texttt{RMSProp(parameters, learning\_rate, rho, epsilon)}
 keeps a running average $s$ of the squared gradient, zero at the start:
 \begin{equation}
@@ -290,8 +315,9 @@ $10^{-3}$) works for many problems.
 $c > 0$ multiplies $m$ by $c$ and $\sqrt s$ by $c$, so the steps do not
 change (up to $\varepsilon$). On the quadratic
 $L = \frac12\sum_i a_i\theta_i^2$ every coordinate therefore moves as if
-its curvature were $1$: the tests need 212 Adam steps (229 RMSProp steps)
-to bring both coordinates below $10^{-6}$, the same number for
+its curvature were $1$: the tests need 212 Adam steps (229 RMSProp,
+61 AdaGrad with $\eta = 0.3$, 192 AdamW) to bring both coordinates below
+$10^{-6}$, the same number for
 $a = (1, 1)$, $(1, 100)$ and $(1, 10^4)$, while plain SGD for $(1, 10^4)$
 does not get there in 20\,000 steps. The invariance holds per element, i.e.\
 along the coordinate axes. If the ill-conditioned directions are not
@@ -303,6 +329,42 @@ gradient has been zero (there $m = s = 0$, so the step is $0$, not NaN).
 Like PyTorch, both optimizers add it \emph{outside} the square root; some
 libraries put it inside or add it to the uncorrected $\sqrt{s}$, which gives
 slightly different numbers for tiny gradients.
+
+\paragraph{AdamW: decoupled weight decay.} The constructor takes Adam's
+arguments and, as the last one, the weight decay $\lambda$. AdamW is
+Adam plus a pull of every element towards zero, computed
+from the old value and applied in the same assignment:
+\begin{equation}
+  \label{eq:adamw}
+  \theta \gets \theta - \eta\,\Bigl(\frac{\hat m}{\sqrt{\hat s} + \varepsilon}
+    + \lambda\,\theta\Bigr)
+  = (1 - \eta\lambda)\,\theta - \eta\,\frac{\hat m}{\sqrt{\hat s} + \varepsilon},
+\end{equation}
+with $\hat m$, $\hat s$ exactly as in~\eqref{eq:adam}. For $\lambda = 0$ it
+is Adam, bit for bit. The default $\lambda = 0.01$ is PyTorch's; with
+$\eta = 10^{-3}$ every element shrinks by the factor $1 - 10^{-5}$ per step,
+so a weight without gradient would halve in about 69\,000 steps.
+
+Why not simply add the L2 penalty $\frac{\lambda}{2}\|\theta\|^2$ to the
+loss? Its gradient $\lambda\theta$ would then be added to $g$. For SGD this
+is the same thing as~\eqref{eq:adamw}: $\theta - \eta(g + \lambda\theta)$.
+For Adam it is not: $\lambda\theta$ would go through the averages and be
+divided by $\sqrt{\hat s}$, so elements with large gradients would be
+regularized less and elements with small gradients more, which is not what
+a penalty on the size of the weights should do. Decoupled decay
+(Loshchilov and Hutter) keeps the decay out of the averages: every element
+shrinks by the same fraction $\eta\lambda$, whatever its gradient.
+
+The decay uses the \emph{old} $\theta$. For $\theta = 1$, $g = 2$,
+$\eta = 0.1$, $\lambda = 0.5$ the first step gives
+$1 - 0.1\,(1 + 0.5) = 0.85$; decaying the value after the Adam step would
+give $0.9 \cdot 0.95 = 0.855$ instead. With $g = 0$ the Adam step is zero
+and only the decay is left: $\theta = 0.95,\ 0.9025,\ 0.857375$.
+
+Following PyTorch, the decay is multiplied by the learning rate, so a
+learning-rate schedule scales it too. The decay applies to every parameter
+given to the optimizer, biases included; excluding them needs parameter
+groups, which come with the PyTorch-style API.
 
 \subsection{Design decisions}
 \label{sec:optimizer-design}
@@ -376,16 +438,24 @@ velocity unchanged. The velocity is never updated in place
 module functions do the checks for every optimizer, so the messages are the
 same everywhere: \code{_positive_float} (finite and $> 0$: learning rate,
 $\varepsilon$) and \code{_decay_rate} (in $[0, 1)$: momentum, $\rho$,
-$\beta_1$, $\beta_2$). They are checked in the order of the arguments,
-after the parameters. Only the learning rate can be changed later, for a
-learning-rate schedule; $\rho$, $\beta_1$, $\beta_2$ and $\varepsilon$ are
-read-only. Changing $\beta_1$ or $\beta_2$ during training would break the
+$\beta_1$, $\beta_2$). The weight decay of AdamW is the exception: it must
+be finite and $\ge 0$, because $\lambda = 0$ is a meaningful value (plain
+Adam), so it uses \code{finite_float} and its own check. The hyperparameters
+are checked in the order of the arguments, after the parameters; AdamW
+lets \code{Adam.__init__} check its five arguments first and checks
+$\lambda$ last. Only the learning rate can be changed later, for a
+learning-rate schedule; $\rho$, $\beta_1$, $\beta_2$, $\varepsilon$ and
+$\lambda$ are read-only. Changing $\beta_1$ or $\beta_2$ during training would break the
 bias correction, which assumes the same $\beta$ in all $t$ steps.
 
-\paragraph{State of the adaptive optimizers.} RMSProp keeps $s$ per
-parameter, Adam the tuple $(m, s, t)$, in dictionaries keyed by the
-\code{Parameter}, created lazily as for momentum (the first step uses
-$(1-\rho)g^2$, $(1-\beta_1)g$ and $(1-\beta_2)g^2$ without zero arrays).
+\paragraph{State of the adaptive optimizers.} AdaGrad keeps the sum $s$
+per parameter, RMSProp the average $s$, Adam and AdamW the tuple
+$(m, s, t)$, in dictionaries keyed by the \code{Parameter}, created lazily
+as for momentum (the first step uses $g^2$, $(1-\rho)g^2$, $(1-\beta_1)g$
+and $(1-\beta_2)g^2$ without zero arrays). The sum is never updated in
+place (\texttt{s += g**2}): that would change the stored state before the
+parameter value is assigned, so a failing assignment would leave a
+changed state behind.
 Adam counts the steps per parameter, as PyTorch does, and stores the three
 values as one tuple only after the parameter value has been assigned:
 if the assignment raises, the whole state of that parameter is unchanged,
@@ -393,6 +463,19 @@ including $t$. A single step count for the whole optimizer would be the
 same here, because \code{step} updates every parameter, but it would have
 to be incremented outside \code{_update} and would count a step that
 failed half-way.
+
+\paragraph{AdamW reuses Adam's direction.} \code{Adam._direction(parameter)}
+computes the direction $\hat m/(\sqrt{\hat s} + \varepsilon)$ and the new
+state $(m, s, t)$ and changes nothing; \code{Adam._update} assigns
+$\theta - \eta \cdot \text{direction}$ and then stores the state, and
+\code{AdamW._update} assigns $\theta - \eta(\text{direction} +
+\lambda\theta)$ and then stores the state. The formulas for $m$, $s$ and
+the bias correction therefore exist once, and the decay is part of the one
+assignment, so the rule ``state stored only after the assignment'' holds
+for AdamW without extra code. When this split was introduced, all Adam
+tests passed without any change, which shows that it does not change
+Adam. \code{AdamW} is a subclass of \code{Adam}, with its own \code{repr}
+(otherwise it would call itself \texttt{Adam(...)}).
 
 \paragraph{No in-place updates.} \code{_update} assigns a new array,
 \texttt{parameter.value = parameter.value - lr * parameter.grad}.
@@ -456,27 +539,38 @@ The tests are in \code{tests/test_optimizers.py}.
         \code{test_a_failed_update_leaves_the_velocity_unchanged},
         \code{test_quadratic_stability_limit},
         \code{test_momentum_is_much_faster_on_an_ill_conditioned_quadratic}.
-  \item \emph{RMSProp and Adam, construction:} defaults; every
-        hyperparameter stored as a Python float; eight invalid values for
-        each of the seven hyperparameters, with the argument named in the
-        message; an invalid learning-rate assignment keeping the old value;
-        read-only $\rho$, $\beta_1$, $\beta_2$, $\varepsilon$; the order of
-        the checks; \code{repr}:
+  \item \emph{Adaptive optimizers, construction} (AdaGrad, RMSProp, Adam,
+        AdamW): defaults; every hyperparameter stored as a Python float;
+        eight invalid values for each hyperparameter (seven for the weight
+        decay, where $0$ and $-0.0$ are valid), with the argument named in
+        the message; an invalid learning-rate assignment keeping the old
+        value; read-only $\rho$, $\beta_1$, $\beta_2$, $\varepsilon$,
+        $\lambda$; the order of the checks; \code{repr}; AdamW is an Adam:
         \code{test_invalid_hyperparameters_are_rejected_and_named},
         \code{test_hyperparameters_are_checked_in_the_order_of_the_arguments}.
-  \item \emph{RMSProp and Adam, update rules:} hand examples; the first
-        step ($\eta/\sqrt{1-\rho}$ and exactly $\eta$ per element);
-        independent reference implementations (Adam with one global step
-        count as in the paper), with a learning-rate change half-way and
+  \item \emph{Adaptive optimizers, update rules:} hand examples; the first
+        step ($\eta$ per element for AdaGrad and Adam,
+        $\eta/\sqrt{1-\rho}$ for RMSProp); AdaGrad's steps $\eta/\sqrt t$
+        over 100 steps and its small steps after large gradients, compared
+        with RMSProp; AdamW's pure decay $0.95, 0.9025, 0.857375$, the decay
+        of the old value ($0.85$, not $0.855$), the same decay for
+        gradients from $10^{-3}$ to $10^3$, and $\lambda = 0$ equal to Adam
+        bit for bit; independent reference implementations (Adam with one
+        global step count as in the paper, AdamW for two values of
+        $\lambda$), with a learning-rate change half-way and
         three pairs of $\beta$ including $\beta_1 = 0$; invariance to
         gradients scaled by $10^{-3}$ and $10^4$; zero gradients and
         $\varepsilon$ outside the root; state per parameter and per
         optimizer, created lazily, $t$ per parameter; an overflowing
-        assignment that keeps value and state; no in-place changes; the
+        assignment that keeps value and state, compared by identity and by
+        content; no in-place changes; the
         same number of steps for condition numbers $1$, $100$ and $10^4$; a
         network equal to a manual computation; XOR learned better than with
         SGD:
         \code{test_adam_matches_a_reference_implementation},
+        \code{test_adagrad_steps_shrink_as_one_over_sqrt_t_and_never_recover},
+        \code{test_adamw_decays_the_old_value_in_the_same_step},
+        \code{test_adamw_with_zero_weight_decay_is_exactly_adam},
         \code{test_scaling_the_gradients_does_not_change_the_steps},
         \code{test_convergence_does_not_depend_on_the_condition_number},
         \code{test_a_failed_update_leaves_value_and_state_unchanged}.
@@ -516,3 +610,20 @@ the step count starting at $2$ or never increasing, the step taken along
 $g$ instead of $\hat m$, wrong \code{repr}s. 42 make a test fail; the
 remaining one changed nothing (a conversion of a value that is already a
 float), so it was a mistake in the mutation, not a gap in the tests.
+
+For AdaGrad and AdamW, 31 bugs were injected: $\varepsilon$ not validated
+or made positive with \code{abs}, the wrong default $\varepsilon$, the sum
+replaced by an average, $|g|$ instead of $g^2$, the new gradient ignored,
+$\varepsilon$ inside the root or missing, $+$ instead of $-$, the sum not
+stored, stored before the assignment or updated in place; the bias
+correction or the step count broken in \code{_direction}, Adam's state not
+stored; the decay ignored, not multiplied by $\eta$, applied after the Adam
+step or with the wrong sign, AdamW's state not stored or stored before the
+assignment, negative $\lambda$ accepted, $\lambda = 0$ rejected, $\lambda$
+not stored as a float or checked before Adam's arguments, the wrong default
+$\lambda$, $\beta_1$ and $\beta_2$ swapped, a wrong \code{repr}, a missing
+property. 30 made a test fail at once. The one that did not was the sum
+updated in place (\texttt{np.add(s, g**2, out=s)}): the atomicity test only
+checked that the state was the same \emph{object} after a failed update,
+and an in-place change keeps the object. The test now also compares the
+content, and catches this bug as well as the same bug in RMSProp.
