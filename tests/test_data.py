@@ -1,4 +1,4 @@
-"""Tests of src/mlkit/data.py (one_hot, train_test_split, iterate_minibatches).
+"""Tests of src/mlkit/data.py (one_hot, train_test_split, iterate_minibatches, DataLoader).
 
 Sections:
     1. one_hot.
@@ -6,14 +6,18 @@ Sections:
     3. iterate_minibatches: coverage, batch sizes, shuffling, validation.
     4. Arguments are never modified, outputs never share memory.
     5. Link to training: batch gradients add up to the full gradient.
+    6. DataLoader: batches, passes and shuffling, the same batches as
+       iterate_minibatches, per-batch conversion and memory, transform,
+       references instead of copies, validation.
 """
 
 import math
+import tracemalloc
 
 import numpy as np
 import pytest
 
-from mlkit.data import iterate_minibatches, one_hot, train_test_split
+from mlkit.data import DataLoader, iterate_minibatches, one_hot, train_test_split
 from mlkit.losses import MSE, CategoricalCrossentropy, SparseCategoricalCrossentropy
 from mlkit.neural_network.activations import Softmax, Tanh
 from mlkit.neural_network.initializers import RandomNormal
@@ -445,3 +449,312 @@ def test_plain_average_of_batch_gradients_is_wrong_when_the_last_batch_is_smalle
         layer.backward(MSE().gradient(Y_batch, layer.forward(X_batch)))
         grads.append(layer.weights.grad)
     assert not np.allclose(np.mean(grads, axis=0), full, rtol=1e-6)
+
+
+# =============================================================================
+# 6. DataLoader
+# =============================================================================
+def loader_labels(loader):
+    """The y batches of one pass, as lists."""
+    return [y_batch.tolist() for _, y_batch in loader]
+
+
+def test_dataloader_hand_example():
+    X = np.arange(10, dtype=np.uint8).reshape(5, 2)
+    batches = list(DataLoader(X, [0, 1, 2, 3, 4], batch_size=2))
+    expected = [([[0, 1], [2, 3]], [0, 1]), ([[4, 5], [6, 7]], [2, 3]), ([[8, 9]], [4])]
+    assert len(batches) == 3
+    for (X_batch, y_batch), (X_expected, y_expected) in zip(batches, expected):
+        assert X_batch.dtype == np.float64
+        np.testing.assert_array_equal(X_batch, X_expected)
+        np.testing.assert_array_equal(y_batch, y_expected)
+
+
+@pytest.mark.parametrize("n_samples, batch_size, sizes, sizes_drop_last", [
+    (10, 3, [3, 3, 3, 1], [3, 3, 3]), (10, 5, [5, 5], [5, 5]), (10, 10, [10], [10]),
+    (10, 11, [10], []), (10, 1, [1] * 10, [1] * 10), (1, 4, [1], []),
+])
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_dataloader_batch_sizes_and_len(n_samples, batch_size, sizes, sizes_drop_last, shuffle):
+    generator = rng() if shuffle else None
+    for drop_last, expected in [(False, sizes), (True, sizes_drop_last)]:
+        loader = DataLoader(*paired_data(n_samples), batch_size, random_generator=generator, drop_last=drop_last)
+        assert [len(y) for _, y in loader] == expected
+        assert len(loader) == len(expected)
+
+
+def test_dataloader_len_of_large_numbers_is_exact():
+    """-(-N // b) is the ceiling without floats; the check uses a broadcast view, no memory."""
+    N = 2**53 + 1                                      # not representable as a float
+    X = np.broadcast_to(np.zeros(1, dtype=np.uint8), (N, 1))
+    loader = DataLoader(X, np.broadcast_to(np.int8(0), (N,)), batch_size=2)
+    assert len(loader) == 2**52 + 1
+    assert len(DataLoader(X, np.broadcast_to(np.int8(0), (N,)), batch_size=2, drop_last=True)) == 2**52
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("batch_size", [1, 3, 7, 50])
+def test_dataloader_every_row_appears_once_per_pass_and_stays_paired(seed, batch_size):
+    loader = DataLoader(*paired_data(23), batch_size, random_generator=rng(seed))
+    for _ in range(3):
+        batches = list(loader)
+        for X_batch, y_batch in batches:
+            assert_paired(X_batch, y_batch)
+        assert sorted(np.concatenate([y for _, y in batches]).tolist()) == list(range(23))
+
+
+def test_dataloader_without_a_generator_keeps_the_order_in_every_pass():
+    loader = DataLoader(*paired_data(7), 3)
+    assert loader_labels(loader) == loader_labels(loader) == [[0, 1, 2], [3, 4, 5], [6]]
+
+
+def test_dataloader_draws_a_new_permutation_on_every_pass():
+    loader = DataLoader(*paired_data(10), 10, random_generator=rng(3))
+    passes = [loader_labels(loader)[0] for _ in range(3)]
+    reference = rng(3)
+    assert passes == [reference.permutation(10).tolist() for _ in range(3)]
+    assert passes[0] != passes[1]
+
+
+def test_dataloader_gives_the_same_batches_as_iterate_minibatches():
+    """Same seed, same permutation per pass: the two are interchangeable in a training loop."""
+    X, y = paired_data(25)
+    X = X.astype(np.float32)
+    loader = DataLoader(X, y, 4, random_generator=rng(8), drop_last=True)
+    reference = rng(8)
+    for _ in range(3):
+        for (a, b), (c, d) in zip(loader, iterate_minibatches(X, y, 4, random_generator=reference, drop_last=True),
+                                  strict=True):
+            np.testing.assert_array_equal(a, c)
+            np.testing.assert_array_equal(b, d)
+            assert a.dtype == c.dtype == np.float64
+
+
+def test_dataloader_draws_the_order_at_the_first_batch():
+    """iter() alone draws nothing; an abandoned pass after one batch draws exactly one permutation."""
+    generator = rng(5)
+    loader = DataLoader(*paired_data(10), 10, random_generator=generator)
+    iter(loader)
+    assert loader_labels(loader) == [rng(5).permutation(10).tolist()]
+
+
+def test_dataloader_same_seed_gives_the_same_sequence_of_passes():
+    def passes(seed):
+        loader = DataLoader(*paired_data(12), 5, random_generator=rng(seed))
+        return [loader_labels(loader) for _ in range(3)]
+
+    assert passes(4) == passes(4)
+    assert passes(4) != passes(5)
+
+
+def test_dataloader_does_not_touch_the_global_random_state():
+    np.random.seed(4)
+    before = np.random.get_state()[1].copy()
+    list(DataLoader(*paired_data(10), 3, random_generator=rng()))
+    np.testing.assert_array_equal(np.random.get_state()[1], before)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.int16, np.bool_, np.float32, np.float64])
+def test_dataloader_converts_x_batches_to_float64_and_keeps_y_dtype(dtype):
+    X = (np.arange(24).reshape(6, 2, 2) % 3).astype(dtype)
+    y = np.arange(6, dtype=np.uint8)
+    for (X_batch, y_batch), indices in zip(DataLoader(X, y, 4), [slice(0, 4), slice(4, 6)]):
+        assert X_batch.dtype == np.float64 and X_batch.shape[1:] == (2, 2)
+        np.testing.assert_array_equal(X_batch, X[indices].astype(np.float64))
+        assert y_batch.dtype == np.uint8
+
+
+def test_dataloader_keeps_one_hot_targets():
+    y = np.eye(3)[[2, 0, 1, 1]]
+    batches = list(DataLoader(np.zeros((4, 2)), y, 3))
+    np.testing.assert_array_equal(batches[0][1], y[:3])
+    assert batches[1][1].shape == (1, 3)
+
+
+def test_dataloader_stores_references_not_copies():
+    X = np.arange(12, dtype=np.uint8).reshape(6, 2)
+    y = np.arange(6)
+    loader = DataLoader(X, y, 6)
+    assert np.shares_memory(loader._X, X) and np.shares_memory(loader._y, y)
+    X[0, 0] = 99                                       # documented: later changes are seen
+    assert next(iter(loader))[0][0, 0] == 99.0
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float64])
+def test_dataloader_batches_never_share_memory_with_the_data(dtype):
+    """Also for float64 X, where astype(copy=False) returns the indexed copy itself."""
+    X, y = paired_data(8)
+    X = X.astype(dtype)
+    X_before, y_before = X.copy(), y.copy()
+    for X_batch, y_batch in DataLoader(X, y, 3, random_generator=rng()):
+        assert not np.shares_memory(X_batch, X) and not np.shares_memory(y_batch, y)
+        X_batch[:] = -1
+        y_batch[:] = -1
+    np.testing.assert_array_equal(X, X_before)
+    np.testing.assert_array_equal(y, y_before)
+
+
+def test_dataloader_never_modifies_its_arguments():
+    X, y = paired_data(9)
+    X, y = read_only(X.astype(np.float32)), read_only(y)
+    X_copy, y_copy = X.copy(), y.copy()
+    for _ in DataLoader(X, y, 4, random_generator=rng(), transform=lambda Z: Z * 2):
+        pass
+    np.testing.assert_array_equal(X, X_copy)
+    np.testing.assert_array_equal(y, y_copy)
+
+
+def test_dataloader_converts_only_one_batch_at_a_time():
+    """uint8 data of 4 MB would be 32 MB as float64; a pass must allocate about one batch."""
+    X = np.zeros((40_000, 100), dtype=np.uint8)
+    y = np.zeros(40_000, dtype=np.uint8)
+    loader = DataLoader(X, y, 50, random_generator=rng(), transform=lambda Z: Z / 255)
+    tracemalloc.start()
+    try:
+        for _ in loader:
+            pass
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    # The permutation (320 kB) plus a few float64 batches (40 kB each); far below X as float64.
+    assert peak < 1_000_000
+    assert peak < X.size * 8 / 30
+
+
+def test_dataloader_transform_is_applied_to_float64_batches():
+    seen = []
+
+    def transform(X_batch):
+        seen.append(X_batch.dtype)
+        return X_batch / 255
+
+    X = np.array([[0, 255], [51, 102], [255, 0]], dtype=np.uint8)
+    batches = list(DataLoader(X, [0, 1, 2], 2, transform=transform))
+    assert seen == [np.float64, np.float64]
+    np.testing.assert_allclose(batches[0][0], [[0.0, 1.0], [0.2, 0.4]], rtol=1e-15)
+    np.testing.assert_allclose(batches[1][0], [[1.0, 0.0]], rtol=1e-15)
+
+
+def test_dataloader_transform_may_change_the_columns_and_its_result_becomes_float64():
+    X = np.arange(6).reshape(3, 2)
+    batches = list(DataLoader(X, [0, 1, 2], 3, transform=lambda Z: Z.sum(axis=1, keepdims=True).astype(np.int64)))
+    X_batch = batches[0][0]
+    assert X_batch.dtype == np.float64
+    np.testing.assert_array_equal(X_batch, [[1.0], [5.0], [9.0]])
+
+
+@pytest.mark.parametrize("transform, error, message", [
+    (lambda Z: Z[:1], ValueError, "transform must keep the number of rows: got 1 rows from a batch of 2"),
+    (lambda Z: np.concatenate([Z, Z]), ValueError, "got 4 rows from a batch of 2"),
+    (lambda Z: Z.sum(), ValueError, "got no rows from a batch of 2"),
+    (lambda Z: np.array(["a", "b"]), TypeError, "expected real numbers for the transformed batch"),
+    (lambda Z: None, TypeError, "expected real numbers for the transformed batch"),
+], ids=["fewer_rows", "more_rows", "scalar", "strings", "None"])
+def test_dataloader_checks_the_result_of_the_transform(transform, error, message):
+    with pytest.raises(error, match=message):
+        list(DataLoader(np.zeros((4, 3)), np.zeros(4), 2, transform=transform))
+
+
+def test_dataloader_last_batch_is_checked_too():
+    """The transform is checked against the size of each batch, also the smaller last one."""
+    with pytest.raises(ValueError, match="got 2 rows from a batch of 1"):
+        list(DataLoader(np.zeros((5, 3)), np.zeros(5), 2, transform=lambda Z: np.zeros((2, 3))))
+
+
+def test_dataloader_properties_are_read_only():
+    loader = DataLoader(*paired_data(7), np.int64(3), drop_last=np.True_)
+    assert loader.batch_size == 3 and type(loader.batch_size) is int
+    assert loader.drop_last is True
+    assert loader.n_samples == 7
+    for name in ["batch_size", "drop_last", "n_samples"]:
+        with pytest.raises(AttributeError):
+            setattr(loader, name, 1)
+
+
+@pytest.mark.parametrize("kwargs, expected", [
+    ({}, "DataLoader(n_samples=7, batch_size=32, shuffle=False, drop_last=False)"),
+    ({"batch_size": 3, "random_generator": rng(), "drop_last": True, "transform": abs},
+     "DataLoader(n_samples=7, batch_size=3, shuffle=True, drop_last=True)"),
+])
+def test_dataloader_repr(kwargs, expected):
+    assert repr(DataLoader(*paired_data(7), **kwargs)) == expected
+
+
+@pytest.mark.parametrize("kwargs, error, message", [
+    ({"batch_size": 0}, ValueError, "batch_size must be positive"),
+    ({"batch_size": -3}, ValueError, "batch_size must be positive"),
+    ({"batch_size": 2.0}, TypeError, "batch_size must be an integer"),
+    ({"batch_size": True}, TypeError, "batch_size must be an integer"),
+    ({"random_generator": 0}, TypeError, "random_generator must be a np.random.Generator"),
+    ({"random_generator": np.random.RandomState(0)}, TypeError, "np.random.Generator"),
+    ({"drop_last": 1}, TypeError, "drop_last must be a bool, got int"),
+    ({"drop_last": None}, TypeError, "drop_last must be a bool, got NoneType"),
+    ({"transform": 5}, TypeError, "transform must be callable or None, got int"),
+    ({"transform": "x / 255"}, TypeError, "transform must be callable or None, got str"),
+], ids=["zero", "negative", "float", "bool", "int_seed", "RandomState", "drop_last_int", "drop_last_None",
+        "transform_int", "transform_str"])
+def test_dataloader_invalid_arguments(kwargs, error, message):
+    with pytest.raises(error, match=message):
+        DataLoader(*paired_data(10), **kwargs)
+
+
+@pytest.mark.parametrize("X, y, error, message", [
+    (np.zeros((4, 2)), np.zeros(3), ValueError, "X has 4 rows but y has 3"),
+    (np.float64(1.0), np.zeros(1), ValueError, "at least one dimension"),
+    (np.zeros((1, 2)), np.float64(1.0), ValueError, "at least one dimension"),
+    (np.zeros((0, 2)), np.zeros(0), ValueError, "needs at least one sample"),
+    (np.array([["x"]]), np.zeros(1), TypeError, "expected real numbers for X, got an array of dtype <U1"),
+    (np.array([[1 + 2j]]), np.zeros(1), TypeError, "expected real numbers for X"),
+    (np.array([[None]]), np.zeros(1), TypeError, "expected real numbers for X"),
+], ids=["lengths", "scalar_X", "scalar_y", "empty", "strings", "complex", "objects"])
+def test_dataloader_invalid_data(X, y, error, message):
+    with pytest.raises(error, match=message):
+        DataLoader(X, y)
+
+
+def test_dataloader_checks_the_arguments_in_order():
+    """Data first, then batch_size, random_generator, drop_last, transform."""
+    cases = [
+        ({"X": np.array([["x"]]), "y": [1, 2]}, "expected real numbers"),
+        ({"X": np.zeros((2, 1)), "y": [1]}, "X has 2 rows"),
+        ({}, "batch_size"),
+        ({"batch_size": 2}, "random_generator"),
+        ({"batch_size": 2, "random_generator": None}, "drop_last"),
+        ({"batch_size": 2, "random_generator": None, "drop_last": False}, "transform"),
+    ]
+    bad = {"X": np.zeros((2, 1)), "y": [1, 2], "batch_size": 0, "random_generator": 1,
+           "drop_last": "no", "transform": 3}
+    for overrides, message in cases:
+        with pytest.raises((TypeError, ValueError), match=message):
+            DataLoader(**{**bad, **overrides})
+
+
+def test_dataloader_failed_construction_does_not_consume_randomness():
+    generator = rng(11)
+    with pytest.raises(TypeError):
+        DataLoader(*paired_data(10), 3, random_generator=generator, transform=7)
+    labels = np.concatenate([y for _, y in DataLoader(*paired_data(10), 3, random_generator=generator)])
+    np.testing.assert_array_equal(labels, rng(11).permutation(10))
+
+
+def test_training_with_a_dataloader_equals_training_with_iterate_minibatches():
+    def train(batches_per_epoch):
+        g = rng(2)
+        network = Network([Dense(3, 4, random_generator=g), Tanh(), Dense(4, 1, random_generator=g)])
+        for batches in batches_per_epoch:
+            for X_batch, y_batch in batches:
+                network.backward(MSE().gradient(y_batch, network.forward(X_batch, training=True)))
+                for parameter in network.parameters:
+                    parameter.value = parameter.value - 0.05 * parameter.grad
+                    parameter.grad = None
+        return [p.value for p in network.parameters]
+
+    X = (rng(3).uniform(0, 255, size=(30, 3))).astype(np.uint8)
+    y = rng(4).normal(size=(30, 1))
+    loader = DataLoader(X, y, 8, random_generator=rng(6), transform=lambda Z: Z / 255)
+    reference = rng(6)
+    X_scaled = X / 255
+    with_loader = train([loader] * 3)
+    with_function = train([iterate_minibatches(X_scaled, y, 8, random_generator=reference) for _ in range(3)])
+    for a, b in zip(with_loader, with_function):
+        np.testing.assert_array_equal(a, b)

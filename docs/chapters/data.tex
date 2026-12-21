@@ -5,7 +5,8 @@
 \subsection{Idea of the file}
 
 The network, the loss and the optimizer can learn. This file decides
-\emph{which data} they see at each step. It contains three functions:\par
+\emph{which data} they see at each step. It contains three functions and a
+class:\par
 % Ragged right: the long signatures cannot be hyphenated.
 \begingroup
 \raggedright
@@ -17,7 +18,11 @@ The network, the loss and the optimizer can learn. This file decides
         shuffles the rows, then splits them into a training and a test set;
   \item \texttt{iterate\_minibatches(X, y, batch\_size, random\_generator=...)}:
         one epoch, the rows in batches of \code{batch_size}, in a new
-        random order on every call.
+        random order on every call;
+  \item \texttt{DataLoader(X, y, batch\_size, random\_generator=..., transform=...)}:
+        the same batches, but from data kept in its own dtype (e.g.\
+        \texttt{uint8} pixels) and converted to float64 one batch at a time
+        (Section~\ref{sec:dataloader}).
 \end{itemize}
 \endgroup
 A training run then reads
@@ -151,6 +156,59 @@ skipped if it is incomplete. Every batch then has the same size, at the cost
 of not using up to $B - 1$ rows in an epoch. Because the order changes every
 epoch, these are different rows each time.
 
+\subsection{DataLoader: converting one batch at a time}
+\label{sec:dataloader}
+
+\paragraph{The problem.} \code{iterate_minibatches} converts the whole $X$ to
+float64 before the first batch. For data stored with $s$ bytes per value,
+$N$ rows and $d$ values per row, that is an extra $8Nd$ bytes next to the
+$sNd$ bytes of the data itself. MNIST is stored as \texttt{uint8} pixels
+($s = 1$): its $60\,000$ training images take 45\,MB, and as float64
+360\,MB. Measured with \code{tracemalloc}, one epoch of
+\code{iterate_minibatches} over the \texttt{uint8} images allocates
+361\,MB at its peak, although every step uses only $64$ rows.
+
+\paragraph{The solution.} A \code{DataLoader} keeps a reference to $X$ as it
+was given and converts only the rows of the current batch:
+\begin{verbatim}
+X_batch = X[indices].astype(np.float64, copy=False)
+X_batch = transform(X_batch)          # if a transform is given
+yield X_batch, y[indices]
+\end{verbatim}
+The memory for the inputs is then the stored data, the permutation ($8N$
+bytes) and about one batch: $sNd + 8N + O(Bd)$ bytes instead of
+$sNd + 8Nd$. For the MNIST epoch above the peak drops from 361\,MB to
+2.4\,MB. The loader is an \emph{iterable}, not an iterator: every
+\code{for} loop over it calls \code{__iter__}, which is one pass over the
+data, so the same object serves all epochs:
+\begin{verbatim}
+loader = DataLoader(X_train, y_train, batch_size=64,
+                    random_generator=rng,
+                    transform=lambda X_batch: X_batch / 255)
+for epoch in range(n_epochs):
+    for X_batch, y_batch in loader:    # a new order in every epoch
+        ...
+\end{verbatim}
+\code{len(loader)} is the number of batches per pass,
+$\lceil N/B\rceil$, or $\lfloor N/B\rfloor$ with \code{drop_last}.
+
+\paragraph{The same batches.} A pass draws one permutation from the
+generator and cuts it into pieces of $B$ indices, exactly like
+\code{iterate_minibatches} (Section~\ref{sec:minibatches}): with the same
+seed the two give the same batches, bit for bit, so everything said there
+(sampling without replacement, the weights $n_b/N$, \code{drop_last}) holds
+for the loader too. A network trained with a loader and a scaling transform
+equals, bit for bit, one trained with \code{iterate_minibatches} on data
+scaled beforehand.
+
+\paragraph{The transform} is applied to every float64 batch, after the
+conversion: dividing \texttt{uint8} pixels by $255$ is its typical use, and
+data augmentation (random shifts of the images) will be another one. Its
+result is converted to float64 again and must keep the number of rows, or
+the pairing with $y$ would be lost; a transform that changes it raises
+\code{ValueError}. It may change the number of columns (e.g.\ to compute
+features).
+
 \subsection{Design decisions}
 \label{sec:data-design}
 
@@ -181,6 +239,36 @@ initializers. The global \code{np.random} state is never touched.
 \paragraph{Copies.} Indexing with an index array always copies in NumPy, so
 every returned array (split parts and batches) is new: changing a batch never
 changes the data. No argument is modified.
+
+\paragraph{DataLoader: references, not copies.} The loader stores $X$ and $y$
+as given, without copying: a copy would cost as much memory as the loader
+saves. Changing the caller's arrays later therefore changes the batches, as
+in PyTorch's \code{TensorDataset}; a caller who does not want this passes a
+copy. The loader itself never modifies them. Its batches are still new
+arrays: the index array copies the rows, and \code{astype(..., copy=False)}
+avoids only a \emph{second} copy when $X$ is already float64; it never
+returns a view of $X$.
+
+\paragraph{DataLoader: checks in the constructor, order at the first batch.}
+Every argument is checked in \code{__init__}, in the order of the
+arguments: $X$ must hold real numbers (bool, int, uint or float, checked on
+the dtype without converting), $X$ and $y$ at least one dimension, the same
+number of rows and at least one row (an empty loader is almost certainly a
+mistake), then \code{batch_size}, \code{random_generator}, \code{drop_last}
+and \code{transform} (\code{None} or callable). A construction that fails
+draws no randomness. \code{__iter__} is a generator function, so the
+permutation is drawn when the first batch is requested; unlike in
+\code{iterate_minibatches} this delays no check, and a pass that is never
+started draws nothing. The length uses integer arithmetic,
+$\lceil N/B\rceil = -\lfloor -N/B\rfloor$, which is exact for any $N$
+(through floats it would be off by one for $N = 2^{53} + 1$).
+\code{batch_size}, \code{drop_last} and \code{n_samples} are read-only:
+changing them during a pass would break \code{len}.
+
+\paragraph{Why both.} \code{iterate_minibatches} stays: \code{fit} uses it,
+and for float64 data it costs nothing extra. \code{DataLoader} is the tool
+for data kept in a smaller dtype; \code{fit}, \code{evaluate} and
+\code{predict} will accept it in the next step.
 
 \subsection{Tests}
 \label{sec:data-tests}
@@ -215,6 +303,25 @@ can be checked in every batch.
   \item \emph{Link to training:} the weighted batch gradients add up to the
         full gradient, while the plain mean does not:
         \code{test_batch_gradients_weighted_by_batch_size_add_up_to_the_full_gradient}.
+  \item \emph{DataLoader:} a hand example with \texttt{uint8} data; batch
+        sizes and \code{len} for six cases with and without shuffling and
+        \code{drop_last}, and an exact \code{len} for $N = 2^{53}+1$ (a
+        broadcast view, no memory); every row once per pass and paired; the
+        order kept without a generator; a new permutation per pass, drawn at
+        the first batch; the same batches as \code{iterate_minibatches}, and
+        a network trained with both equal bit for bit; float64 batches for
+        five dtypes, $y$ dtype and one-hot targets kept; references to the
+        data, batches that never share memory with it (also for float64),
+        read-only arguments untouched; less than 1\,MB allocated in a pass
+        over 4\,MB of \texttt{uint8} data (32\,MB as float64); the transform
+        on float64 batches, its result converted, a changed number of rows
+        (also in the smaller last batch) and non-numeric results rejected;
+        17 invalid arguments and data, the order of the checks, no
+        randomness consumed by a failed construction; read-only properties
+        and \code{repr}:
+        \code{test_dataloader_gives_the_same_batches_as_iterate_minibatches},
+        \code{test_dataloader_converts_only_one_batch_at_a_time},
+        \code{test_dataloader_batches_never_share_memory_with_the_data}.
 \end{enumerate}
 \endgroup
 
@@ -226,3 +333,17 @@ of copies, lazy validation through \code{yield from}, $y$ converted to float,
 every missing check, and others. Every one makes a test fail. A first
 version of the ``views'' mutation indexed with an index array again, which
 still copies; it was equivalent and was replaced by a real slice.
+
+For \code{DataLoader}, 35 further bugs were injected: $X$ converted to
+float64 or copied as a whole, the dtype, shape, length or emptiness check
+missing, bools rejected, an unchecked \code{batch_size}, generator,
+\code{drop_last} (or NumPy bools rejected) or transform, \code{drop_last}
+stored unconverted, two checks swapped, \code{len} off by one, computed
+through floats or ignoring \code{drop_last}, no shuffling, one permutation
+for all passes, sampling with replacement, \code{drop_last} ignored or
+dropping every batch, batches one row short, no conversion or a conversion
+to float32, a slice (a view) instead of the indexed rows, the transform
+ignored, applied to the raw dtype or its result not converted, the number
+of rows unchecked, compared with \code{batch_size} instead of the actual
+batch, or a scalar result accepted, $y$ indexed differently from $X$, a
+wrong \code{repr} and a wrong \code{n_samples}. Every one makes a test fail.
