@@ -12,8 +12,15 @@
     history["val_accuracy"][-1]                     # accuracy after the last epoch
     probabilities = predict(network, X_new)
 
+Data in a smaller dtype than float64 (e.g. uint8 pixels) is given as a
+`DataLoader`, which converts one batch at a time:
+
+    loader = DataLoader(X_uint8, y, batch_size=64, random_generator=rng, transform=lambda X: X / 255)
+    fit(network, loss, optimizer, loader, epochs=10)
+
 Plain functions, not methods: the loop only combines objects that already
-exist (network, loss, optimizer, `iterate_minibatches`). The estimator
+exist (network, loss, optimizer, batches). The network may be a `Network`
+or a `Module`. The estimator
 facade (`MLPClassifier`) will call `fit` later.
 
 Math: docs/chapters/training.tex.
@@ -24,23 +31,36 @@ import math
 import numpy as np
 
 from mlkit._validation import positive_int
-from mlkit.data import _check_generator, _check_same_length, iterate_minibatches
+from mlkit.data import DataLoader, _check_generator, _check_same_length, iterate_minibatches
+from mlkit.neural_network.module import no_grad
 
 
-def predict(network, X, batch_size=1024):
+def _check_evaluation_loader(loader):
+    """Raise ValueError unless `loader` gives every row, in the stored order."""
+    if loader.shuffle or loader.drop_last:
+        raise ValueError(
+            "predict and evaluate (also for validation_data) need every row in its order; "
+            "use a DataLoader without random_generator and drop_last"
+        )
+
+
+def predict(network, X, batch_size=None):
     """Network output for every row of `X`, computed in batches.
 
     Runs with ``training=False`` and never shuffles, so the outputs are in
     the order of the input rows. Every row passes through the network
     independently of the other rows of its batch, so the result does not
-    depend on `batch_size`; only the memory of one forward pass does.
+    depend on `batch_size`; only the memory of one forward pass does. Runs
+    inside `no_grad`, so no layer keeps arrays of the pass.
 
     Args:
         network (Network): The network (any object with
             ``forward(X, training)``).
-        X (array_like): Inputs, shape (N, ...), N >= 1. Converted and
-            checked by the first layer.
-        batch_size (int, optional): Rows per forward pass. Default 1024.
+        X (array_like or DataLoader): Inputs, shape (N, ...), N >= 1.
+            Converted and checked by the first layer. A DataLoader must not
+            shuffle or drop rows; its targets are ignored.
+        batch_size (int or None, optional): Rows per forward pass. Default
+            None: 1024. Not allowed with a DataLoader, which has its own.
 
     Returns:
         np.ndarray: New array with the outputs of all rows, e.g. shape
@@ -50,19 +70,27 @@ def predict(network, X, batch_size=1024):
         TypeError: If `batch_size` is not an integer (or, from a layer, `X`
             does not contain real numbers).
         ValueError: If `batch_size` is not positive or `X` has no rows (or,
-            from a layer, a shape does not fit).
+            from a layer, a shape does not fit), for a DataLoader that
+            shuffles or drops rows, or one together with `batch_size`.
     """
-    batch_size = positive_int(batch_size, "batch_size")
+    if isinstance(X, DataLoader):
+        if batch_size is not None:
+            raise ValueError("a DataLoader has its own batch_size; do not pass another one")
+        _check_evaluation_loader(X)
+        with no_grad():
+            return np.concatenate([network.forward(X_batch, training=False) for X_batch, _ in X], axis=0)
+    batch_size = 1024 if batch_size is None else positive_int(batch_size, "batch_size")
     X = np.asarray(X)
     # np.concatenate of no outputs would raise an unclear error.
     if X.ndim == 0 or len(X) == 0:
         raise ValueError(f"predict needs at least one sample, got X of shape {X.shape}")
-    outputs = [network.forward(X[start:start + batch_size], training=False)
-               for start in range(0, len(X), batch_size)]
+    with no_grad():
+        outputs = [network.forward(X[start:start + batch_size], training=False)
+                   for start in range(0, len(X), batch_size)]
     return np.concatenate(outputs, axis=0)
 
 
-def evaluate(network, loss, X, y, *, metrics=None, batch_size=1024):
+def evaluate(network, loss, X, y=None, *, metrics=None, batch_size=None):
     """Loss and metrics of the network on a data set, without training.
 
     The loss is computed once on all outputs. Because a loss is a mean over
@@ -74,12 +102,14 @@ def evaluate(network, loss, X, y, *, metrics=None, batch_size=1024):
     Args:
         network (Network): The network.
         loss (Loss): Loss whose ``value(y, outputs)`` is reported.
-        X (array_like): Inputs, shape (N, ...), N >= 1.
-        y (array_like): Targets in the form `loss` expects.
+        X (array_like or DataLoader): Inputs, shape (N, ...), N >= 1, or a
+            DataLoader with inputs and targets (see `predict`).
+        y (array_like): Targets in the form `loss` expects. Required for
+            arrays, not allowed with a DataLoader.
         metrics (dict[str, callable] or None, optional): Name -> function
             ``f(y_true, y_pred) -> float``, e.g. ``{"accuracy": accuracy}``.
             Default None (loss only).
-        batch_size (int, optional): Passed to `predict`. Default 1024.
+        batch_size (int, optional): Passed to `predict`.
 
     Returns:
         dict[str, float]: ``{"loss": ..., name: ...}``, the loss first and
@@ -91,18 +121,21 @@ def evaluate(network, loss, X, y, *, metrics=None, batch_size=1024):
             check the targets).
     """
     metrics = _check_metrics(metrics)
+    _check_targets(X, y)
     outputs = predict(network, X, batch_size)
+    if isinstance(X, DataLoader):
+        y = X._y                             # same rows and order as the outputs
     results = {"loss": loss.value(y, outputs)}
     for name, metric in metrics.items():
         results[name] = metric(y, outputs)
     return results
 
 
-def fit(network, loss, optimizer, X, y, *, epochs, batch_size=32, random_generator,
+def fit(network, loss, optimizer, X, y=None, *, epochs, batch_size=None, random_generator=None,
         validation_data=None, metrics=None, verbose=False):
     """Train the network with mini-batch gradient descent.
 
-    One epoch: ``iterate_minibatches`` draws a new order, and for every batch
+    One epoch: a new order is drawn, and for every batch
 
         outputs = network.forward(X_batch, training=True)
         network.backward(loss.gradient(y_batch, outputs))
@@ -119,18 +152,26 @@ def fit(network, loss, optimizer, X, y, *, epochs, batch_size=32, random_generat
     show up after minutes of training.
 
     Args:
-        network (Network): The network to train (its parameters change).
+        network (Network or Module): The network to train (its parameters
+            change).
         loss (Loss): Loss to minimize.
         optimizer (Optimizer): Built on ``network.parameters``.
-        X (array_like): Training inputs, shape (N, ...), N >= 1.
+        X (array_like or DataLoader): Training inputs, shape (N, ...),
+            N >= 1, or a DataLoader with the training data. A DataLoader
+            brings its own targets, batch size and order: `y`, `batch_size`
+            and `random_generator` must then not be given, and it shuffles
+            only if it was created with a generator.
         y (array_like): Training targets, N rows, in the form `loss`
-            expects.
+            expects. Required unless X is a DataLoader.
         epochs (int): Number of passes over the data, >= 1.
-        batch_size (int, optional): Rows per gradient step. Default 32.
+        batch_size (int or None, optional): Rows per gradient step. Default
+            None: 32.
         random_generator (np.random.Generator): Shuffles every epoch.
-            Required: training without shuffling is rarely what one wants.
-        validation_data (tuple or None, optional): ``(X_val, y_val)``,
-            evaluated with `evaluate` after every epoch. Default None.
+            Required for arrays: training without shuffling is rarely what
+            one wants.
+        validation_data (tuple, DataLoader or None, optional):
+            ``(X_val, y_val)`` or a DataLoader that neither shuffles nor
+            drops rows, evaluated with `evaluate` after every epoch. Default None.
         metrics (dict[str, callable] or None, optional): As in `evaluate`;
             computed on the validation data only (on the training data they
             would cost a second pass every epoch). Default None.
@@ -146,8 +187,9 @@ def fit(network, loss, optimizer, X, y, *, epochs, batch_size=32, random_generat
             `verbose` is not a bool, an integer argument is not an integer,
             or for invalid `validation_data` or `metrics`.
         ValueError: If `epochs` or `batch_size` is not positive, X has no
-            rows, X and y (or X_val and y_val) differ in length, or metrics
-            are given without validation data.
+            rows, X and y (or X_val and y_val) differ in length, y is
+            missing, metrics are given without validation data, or a
+            DataLoader has no batches or comes with an argument it replaces.
         RuntimeError: If the loss of a batch is NaN or infinite (usually a
             too large learning rate); the message contains the losses of the
             epochs before. Overflow warnings of such a run are suppressed in
@@ -156,12 +198,22 @@ def fit(network, loss, optimizer, X, y, *, epochs, batch_size=32, random_generat
     # batch_size is checked by the first iterate_minibatches call, before it
     # draws a permutation and before the first step; no second check here.
     epochs = positive_int(epochs, "epochs")
-    _check_generator(random_generator)
+    _check_targets(X, y)
+    if isinstance(X, DataLoader):
+        for name, value in [("batch_size", batch_size), ("random_generator", random_generator)]:
+            if value is not None:
+                raise ValueError(f"a DataLoader has its own {name}; do not pass another one")
+        if len(X) == 0:
+            raise ValueError(f"the DataLoader has no batches: {X!r}")
+    else:
+        _check_generator(random_generator)
+        batch_size = 32 if batch_size is None else batch_size
     if not isinstance(verbose, (bool, np.bool_)):
         raise TypeError(f"verbose must be a bool, got {type(verbose).__name__}")
-    X, y = _check_same_length(X, y)
-    if len(X) == 0:
-        raise ValueError("fit needs at least one training sample")
+    if not isinstance(X, DataLoader):
+        X, y = _check_same_length(X, y)
+        if len(X) == 0:
+            raise ValueError("fit needs at least one training sample")
     validation_data = _check_validation_data(validation_data)
     metrics = _check_metrics(metrics)
     # Metrics are computed on the validation data only; without it they
@@ -177,7 +229,9 @@ def fit(network, loss, optimizer, X, y, *, epochs, batch_size=32, random_generat
 
     for epoch in range(epochs):
         total, n_seen = 0.0, 0
-        for X_batch, y_batch in iterate_minibatches(X, y, batch_size, random_generator=random_generator):
+        batches = (X if isinstance(X, DataLoader)
+                   else iterate_minibatches(X, y, batch_size, random_generator=random_generator))
+        for X_batch, y_batch in batches:
             # A diverging run overflows to inf and then NaN. Overflow and
             # invalid operations are not warned about here; the loss check
             # below reports them as one clear error instead.
@@ -208,6 +262,15 @@ def fit(network, loss, optimizer, X, y, *, epochs, batch_size=32, random_generat
             print(_format_epoch(epoch + 1, epochs, history))
 
     return history
+
+
+def _check_targets(X, y):
+    """Raise ValueError unless the targets are given exactly once."""
+    if isinstance(X, DataLoader):
+        if y is not None:
+            raise ValueError("a DataLoader already contains the targets; do not pass y")
+    elif y is None:
+        raise ValueError("y is required unless X is a DataLoader")
 
 
 def _check_metrics(metrics):
@@ -246,27 +309,32 @@ def _check_metrics(metrics):
 
 
 def _check_validation_data(validation_data):
-    """Return ``(X_val, y_val)`` as arrays of equal length, or None, or raise.
+    """Return the arguments ``(X, y)`` for `evaluate`, or None, or raise.
 
     The lengths are checked here, before training: the loss would only
     notice them after the first epoch.
 
     Args:
-        validation_data (tuple, list or None): ``(X_val, y_val)``.
+        validation_data (tuple, list, DataLoader or None): ``(X_val, y_val)``
+            or a loader.
 
     Returns:
-        tuple[np.ndarray, np.ndarray] or None: X_val as float64, y_val with
-        its dtype (see `mlkit.data._check_same_length`).
+        tuple or None: X_val as float64 and y_val with its dtype (see
+        `mlkit.data._check_same_length`), or ``(loader, None)``.
 
     Raises:
         TypeError: If `validation_data` is not None or a tuple/list of
             exactly two elements, or X_val does not contain real numbers.
-        ValueError: If X_val and y_val have different lengths or no rows.
+        ValueError: If X_val and y_val have different lengths or no rows, or
+            a loader shuffles or drops rows.
     """
     if validation_data is None:
         return None
+    if isinstance(validation_data, DataLoader):
+        _check_evaluation_loader(validation_data)
+        return validation_data, None
     if not isinstance(validation_data, (tuple, list)) or len(validation_data) != 2:
-        raise TypeError("validation_data must be a pair (X_val, y_val)")
+        raise TypeError("validation_data must be a pair (X_val, y_val) or a DataLoader")
     X_val, y_val = _check_same_length(*validation_data)
     if len(X_val) == 0:
         raise ValueError("validation_data needs at least one sample")

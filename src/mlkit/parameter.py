@@ -116,6 +116,22 @@ class Parameter:
     def grad(self, new_grad):
         self._grad = None if new_grad is None else self._checked_copy(new_grad, "grad")
 
+    # For the library's own code: like the setters, but an array the caller has
+    # just created and will not use again is stored itself instead of a copy.
+    def _take_value(self, array):
+        self._value = self._owned(array, "value")
+
+    def _take_grad(self, array):
+        self._grad = self._owned(array, "grad")
+
+    def _owned(self, array, what):
+        """`array` itself, made read-only, if it can be stored as it is; else a checked copy."""
+        if (type(array) is np.ndarray and array.dtype == np.float64 and array.shape == self._value.shape
+                and array.flags.owndata and array.flags.c_contiguous):
+            array.flags.writeable = False
+            return array
+        return self._checked_copy(array, what)
+
     def _checked_copy(self, array, what):
         array = as_float_array(array, f"{self._name}.{what}")
         if array.shape != self._value.shape:

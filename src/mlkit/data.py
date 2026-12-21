@@ -10,9 +10,9 @@ All randomness comes from an explicit np.random.Generator; the global
 ``np.random`` state is never used. No function modifies its arguments, and
 every returned array is new (fancy indexing ``X[indices]`` always copies).
 
-X is always converted to float64 (it is the network input). y keeps its
-dtype, because it may hold integer labels for
-`SparseCategoricalCrossentropy`.
+Batches of X are float64 (they are the network input). `train_test_split`
+keeps the dtype of X, so uint8 pixels stay small. y always keeps its dtype,
+because it may hold integer labels for `SparseCategoricalCrossentropy`.
 
 `DataLoader` is the memory-saving way to get mini-batches: it keeps X in
 the dtype it was given (e.g. uint8 pixels, 8x smaller than float64) and
@@ -67,10 +67,16 @@ def one_hot(labels, n_classes):
 
 
 def _check_same_length(X, y):
+    """Like `_paired_arrays`, but with X converted to float64."""
+    X, y = _paired_arrays(X, y)
+    return as_float_array(X, "X"), y
+
+
+def _paired_arrays(X, y):
     """Return ``(X, y)`` as arrays with the same number of rows, or raise.
 
-    X is converted to float64 (inputs). y is not converted: it may hold
-    integer labels, which must stay integers.
+    Neither is converted: X may be stored in a small dtype such as uint8,
+    and y may hold integer labels, which must stay integers.
 
     Args:
         X (array_like): Inputs, shape (N, ...).
@@ -85,8 +91,9 @@ def _check_same_length(X, y):
         ValueError: If X or y is 0-dimensional (a scalar has no rows), or
             their numbers of rows differ.
     """
-    X = as_float_array(X, "X")
-    y = np.asarray(y)
+    X, y = np.asarray(X), np.asarray(y)
+    if X.dtype.kind not in _REAL_DTYPE_KINDS:
+        raise TypeError(f"expected real numbers for X, got an array of dtype {X.dtype}")
     # len() of a 0-d array raises TypeError, so this comes first.
     if X.ndim == 0 or y.ndim == 0:
         raise ValueError(
@@ -121,7 +128,7 @@ def train_test_split(X, y, test_fraction=0.2, *, random_generator):
     ``0.28 * 25`` is 7.000000000000001 in floating point.
 
     Args:
-        X (array_like): Inputs, shape (N, ...); converted to float64.
+        X (array_like): Inputs, shape (N, ...); dtype kept.
         y (array_like): Targets, shape (N, ...): labels or one-hot rows;
             dtype kept.
         test_fraction (float, optional): Fraction of rows for the test set,
@@ -142,7 +149,7 @@ def train_test_split(X, y, test_fraction=0.2, *, random_generator):
             training set empty (fewer than 2 rows, or a fraction so close to
             1 that every row goes to the test set).
     """
-    X, y = _check_same_length(X, y)
+    X, y = _paired_arrays(X, y)
     _check_generator(random_generator)
     test_fraction = finite_float(test_fraction, "test_fraction")
     if not 0 < test_fraction < 1:
@@ -269,6 +276,7 @@ class DataLoader:
     Attributes:
         batch_size (int): Read-only.
         drop_last (bool): Read-only.
+        shuffle (bool): Whether a `random_generator` was given (read-only).
         n_samples (int): Number of rows N (read-only).
 
     Raises:
@@ -284,17 +292,7 @@ class DataLoader:
 
     def __init__(self, X, y, batch_size=32, *, random_generator=None, drop_last=False, transform=None):
         # Not converted: keeping X in its own dtype is the point of the class.
-        X, y = np.asarray(X), np.asarray(y)
-        if X.dtype.kind not in _REAL_DTYPE_KINDS:
-            raise TypeError(f"expected real numbers for X, got an array of dtype {X.dtype}")
-        # len() of a 0-d array raises TypeError, so this comes first.
-        if X.ndim == 0 or y.ndim == 0:
-            raise ValueError(
-                f"X and y must have at least one dimension (one row per sample), "
-                f"got shapes {X.shape} and {y.shape}"
-            )
-        if len(X) != len(y):
-            raise ValueError(f"X has {len(X)} rows but y has {len(y)}")
+        X, y = _paired_arrays(X, y)
         if len(X) == 0:
             raise ValueError("a DataLoader needs at least one sample")
         batch_size = positive_int(batch_size, "batch_size")
@@ -321,6 +319,11 @@ class DataLoader:
     def drop_last(self):
         """bool: Whether an incomplete last batch is skipped (read-only)."""
         return self._drop_last
+
+    @property
+    def shuffle(self):
+        """bool: Whether every pass draws a new order (read-only)."""
+        return self._random_generator is not None
 
     @property
     def n_samples(self):
@@ -362,4 +365,4 @@ class DataLoader:
 
     def __repr__(self):
         return (f"DataLoader(n_samples={self.n_samples}, batch_size={self._batch_size}, "
-                f"shuffle={self._random_generator is not None}, drop_last={self._drop_last})")
+                f"shuffle={self.shuffle}, drop_last={self._drop_last})")

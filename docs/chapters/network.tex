@@ -72,6 +72,7 @@ overwrite \code{grad} (Section~\ref{sec:dense-implementation}). Rather than
 compute silently wrong gradients, the network rejects the same layer object
 twice and two layers that share a \code{Parameter} (\code{ValueError}). Two
 equal but distinct layers, e.g.\ two \code{ReLU()} instances, are fine.
+A \code{Module} (Section~\ref{sec:module}) supports both.
 
 \paragraph{Training flag.} \code{training} is an argument of every
 \code{forward} call, not a mode stored in the network (as \code{model.train()}

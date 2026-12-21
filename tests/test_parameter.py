@@ -284,3 +284,28 @@ def test_repr_shows_name_shape_and_whether_a_gradient_is_set():
     assert repr(parameter) == "Parameter(name='dense_1.weights', shape=(3, 2), grad=None)"
     parameter.grad = np.zeros((3, 2))
     assert repr(parameter) == "Parameter(name='dense_1.weights', shape=(3, 2), grad=set)"
+
+
+# =============================================================================
+# Arrays handed over by the library
+# =============================================================================
+@pytest.mark.parametrize("take, attribute", [("_take_value", "value"), ("_take_grad", "grad")])
+def test_take_stores_a_new_array_itself_and_makes_it_read_only(take, attribute):
+    parameter = Parameter(np.zeros((2, 3)), "w")
+    array = np.ones((2, 3))
+    getattr(parameter, take)(array)
+    assert getattr(parameter, attribute) is array and not array.flags.writeable
+
+
+@pytest.mark.parametrize("take, attribute", [("_take_value", "value"), ("_take_grad", "grad")])
+def test_take_copies_what_cannot_be_stored_and_checks_the_shape(take, attribute):
+    columns, rows = np.arange(12.0).reshape(2, 6)[:, :3], np.arange(12.0).reshape(4, 3)[:2]
+    for array in [columns, rows, np.asfortranarray(np.ones((2, 3))), np.ones((2, 3), dtype=np.float32)]:
+        parameter = Parameter(np.zeros((2, 3)), "w")
+        getattr(parameter, take)(array)
+        stored = getattr(parameter, attribute)
+        assert not np.shares_memory(stored, array) and array.flags.writeable
+        assert stored.dtype == np.float64 and stored.flags.c_contiguous and not stored.flags.writeable
+        np.testing.assert_array_equal(stored, array)
+    with pytest.raises(ValueError, match="must have shape"):
+        getattr(parameter, take)(np.ones(3))

@@ -165,7 +165,7 @@ def _images_and_labels(images, labels, name):
         name (str): "training" or "test", for the messages.
 
     Returns:
-        tuple[np.ndarray, np.ndarray]: ``X`` (N, 784) float64 in [0, 1],
+        tuple[np.ndarray, np.ndarray]: ``X`` (N, 784) uint8 in 0-255,
         ``y`` (N,) ``np.intp``.
 
     Raises:
@@ -179,8 +179,8 @@ def _images_and_labels(images, labels, name):
         raise ValueError(f"{len(images)} {name} images but {len(labels)} labels")
     if len(labels) and labels.max() >= N_CLASSES:
         raise ValueError(f"{name} labels must be digits 0-9, got {labels.max()}")
-    # uint8 / 255.0 is already float64: no float64 copy of the raw bytes first.
-    return images.reshape(len(images), -1) / 255.0, labels.astype(np.intp)
+    # Kept as uint8: 8 times smaller than float64. Batches are scaled later.
+    return images.reshape(len(images), -1), labels.astype(np.intp)
 
 
 def load_mnist(cache_dir=DEFAULT_CACHE_DIR, *, base_url=BASE_URL):
@@ -194,8 +194,9 @@ def load_mnist(cache_dir=DEFAULT_CACHE_DIR, *, base_url=BASE_URL):
 
     Returns:
         tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        ``X_train`` (60000, 784) and ``X_test`` (10000, 784), float64 pixels
-        in [0, 1]; ``y_train`` (60000,) and ``y_test`` (10000,), integer
+        ``X_train`` (60000, 784) and ``X_test`` (10000, 784), uint8 pixels
+        0-255 (divide by 255 per batch, see the ``transform`` of
+        `mlkit.data.DataLoader`); ``y_train`` (60000,) and ``y_test`` (10000,), integer
         labels 0-9 (``np.intp``).
 
     Raises:

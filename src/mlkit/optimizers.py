@@ -56,6 +56,30 @@ def _decay_rate(value, name):
     return value
 
 
+# The update rules below work in place on arrays they have just created, never
+# on stored ones: a new array for every operation would make a step of Adam
+# about twice as slow. Results are the same, bit for bit, as from the formulas
+# in the docstrings. `out=` with an explicit array (instead of ``a * b``) because
+# NumPy returns immutable scalars, not arrays, for 0-d parameters.
+def _product(first, second):
+    """``first * second`` as a new, writable array of the shape of `second`."""
+    return np.multiply(first, second, out=np.empty_like(second))
+
+
+def _descend(parameter, step):
+    """Assign ``parameter.value - step``. `step` must be a new array; it is reused."""
+    parameter._take_value(np.subtract(parameter.value, step, out=step))
+
+
+def _adaptive_step(learning_rate, grad, s, epsilon):
+    """``learning_rate * grad / (sqrt(s) + epsilon)`` as a new array (AdaGrad, RMSProp)."""
+    root = np.sqrt(s, out=np.empty_like(s))
+    root += epsilon
+    step = _product(learning_rate, grad)
+    step /= root
+    return step
+
+
 class Optimizer:
     """Base class (contract) for optimizers.
 
@@ -255,14 +279,23 @@ class SGD(Optimizer):
         so an update that raises leaves both unchanged.
         """
         if self.momentum == 0:
-            parameter.value = parameter.value - self.learning_rate * parameter.grad
+            _descend(parameter, _product(self.learning_rate, parameter.grad))
             return
         grad = parameter.grad
         velocity = self._velocities.get(parameter)
         # First step: v = mu * 0 + g = g, without allocating a zero array.
-        velocity = grad if velocity is None else self.momentum * velocity + grad
-        step = grad + self.momentum * velocity if self.nesterov else velocity
-        parameter.value = parameter.value - self.learning_rate * step
+        if velocity is None:
+            velocity = grad
+        else:
+            velocity = _product(self.momentum, velocity)
+            velocity += grad
+        if self.nesterov:
+            step = _product(self.momentum, velocity)
+            step += grad
+            step *= self.learning_rate
+        else:
+            step = _product(self.learning_rate, velocity)
+        _descend(parameter, step)
         # Stored only after the assignment succeeded. Never modified in place:
         # after the first step it is the caller's gradient array itself.
         self._velocities[parameter] = velocity
@@ -342,11 +375,13 @@ class AdaGrad(Optimizer):
         """
         grad = parameter.grad
         total = self._sums.get(parameter)
-        # First step: s = 0 + g**2, without a zero array. Never `+=`: that
-        # would modify the stored array in place.
-        total = grad**2 if total is None else total + grad**2
-        parameter.value = parameter.value - self.learning_rate * grad / (np.sqrt(total) + self.epsilon)
-        self._sums[parameter] = total
+        # First step: s = 0 + g**2, without a zero array. The old sum is added
+        # to the new array; the stored one is never modified.
+        new_total = _product(grad, grad)
+        if total is not None:
+            new_total += total
+        _descend(parameter, _adaptive_step(self.learning_rate, grad, new_total, self.epsilon))
+        self._sums[parameter] = new_total
 
     def __repr__(self):
         return (f"AdaGrad(learning_rate={self.learning_rate}, epsilon={self.epsilon}, "
@@ -430,11 +465,13 @@ class RMSProp(Optimizer):
         """
         grad = parameter.grad
         average = self._averages.get(parameter)
-        squared = (1 - self.rho) * grad**2
         # First step: s = rho * 0 + (1 - rho) g**2, without a zero array.
-        average = squared if average is None else self.rho * average + squared
-        parameter.value = parameter.value - self.learning_rate * grad / (np.sqrt(average) + self.epsilon)
-        self._averages[parameter] = average
+        new_average = _product(grad, grad)
+        new_average *= 1 - self.rho
+        if average is not None:
+            new_average += self.rho * average
+        _descend(parameter, _adaptive_step(self.learning_rate, grad, new_average, self.epsilon))
+        self._averages[parameter] = new_average
 
     def __repr__(self):
         return (f"RMSProp(learning_rate={self.learning_rate}, rho={self.rho}, "
@@ -537,21 +574,28 @@ class Adam(Optimizer):
         """
         grad = parameter.grad
         state = self._states.get(parameter)
-        new_m = (1 - self.beta1) * grad
-        new_s = (1 - self.beta2) * grad**2
-        if state is None:                    # first step: averages start at 0
-            m, s, t = new_m, new_s, 1
-        else:
-            m, s, t = state
-            m, s, t = self.beta1 * m + new_m, self.beta2 * s + new_s, t + 1
-        m_hat = m / (1 - self.beta1**t)
-        s_hat = s / (1 - self.beta2**t)
-        return m_hat / (np.sqrt(s_hat) + self.epsilon), (m, s, t)
+        m = _product(1 - self.beta1, grad)
+        s = _product(grad, grad)
+        s *= 1 - self.beta2
+        t = 1
+        if state is not None:                # first step: averages start at 0
+            old_m, old_s, old_t = state
+            scratch = _product(self.beta1, old_m)
+            m += scratch
+            s += np.multiply(self.beta2, old_s, out=scratch)
+            t = old_t + 1
+        direction = np.divide(m, 1 - self.beta1**t, out=np.empty_like(m))                 # m_hat
+        root = np.divide(s, 1 - self.beta2**t, out=scratch if state is not None else np.empty_like(s))
+        np.sqrt(root, out=root)                                                           # sqrt(s_hat)
+        root += self.epsilon
+        direction /= root
+        return direction, (m, s, t)
 
     def _update(self, parameter):
         """Apply one Adam step to `parameter` (assignment, not in place)."""
         direction, state = self._direction(parameter)
-        parameter.value = parameter.value - self.learning_rate * direction
+        direction *= self.learning_rate
+        _descend(parameter, direction)
         self._states[parameter] = state
 
     def __repr__(self):
@@ -620,8 +664,9 @@ class AdamW(Adam):
         the Adam step; the state is stored only after the assignment.
         """
         direction, state = self._direction(parameter)
-        parameter.value = parameter.value - self.learning_rate * (
-            direction + self.weight_decay * parameter.value)
+        direction += self.weight_decay * parameter.value
+        direction *= self.learning_rate
+        _descend(parameter, direction)
         self._states[parameter] = state
 
     def __repr__(self):

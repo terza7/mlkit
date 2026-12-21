@@ -20,6 +20,9 @@ validation; the comparison and the choice of the best optimizer use the
 validation set only. The 10 000 test images are evaluated once per
 optimizer, at the end, and reported for information: choosing by test
 accuracy would make the reported accuracy optimistic.
+
+The images stay uint8 in memory; every batch is converted to float64 and
+scaled to [0, 1] when it is used (`DataLoader`).
 """
 
 import argparse
@@ -27,7 +30,7 @@ import time
 
 import numpy as np
 
-from mlkit.data import train_test_split
+from mlkit.data import DataLoader, train_test_split
 from mlkit.losses import SparseCategoricalCrossentropy
 from mlkit.metrics import accuracy, confusion_matrix
 from mlkit.neural_network.activations import ReLU, Softmax
@@ -61,6 +64,11 @@ OPTIMIZERS = {
     "adamw": ("AdamW, lr 0.001, decay 0.01",
               lambda parameters: AdamW(parameters, learning_rate=0.001, weight_decay=0.01)),
 }
+
+
+def scale(X_batch):
+    """Pixels 0-255 to [0, 1]."""
+    return X_batch / 255
 
 
 def build_network(random_generator):
@@ -104,31 +112,38 @@ def most_confused_pairs(matrix, count=5):
     return [(int(i), int(j), int(errors[i, j])) for i, j in zip(true, predicted) if errors[i, j] > 0]
 
 
-def train_one(name, data, epochs):
+def train_one(name, train_data, val_loader, test_loader, y_test, epochs):
     """Train a fresh network with optimizer `name`; return its result.
 
     The initial weights and the batch order come from fixed seeds, the same
     for every optimizer.
 
+    Args:
+        name (str): Key of `OPTIMIZERS`.
+        train_data (tuple): ``(X_train, y_train)``, uint8 images.
+        val_loader, test_loader (DataLoader): In order, without shuffling.
+        y_test (np.ndarray): Labels of the test images.
+        epochs (int): Passes over the training data.
+
     Returns:
         dict: ``history`` (from `fit`), ``seconds``, ``test_accuracy`` and
         ``network``; all but ``seconds`` are None if training diverged.
     """
-    X_train, y_train, X_val, y_val, X_test, y_test = data
     description, make_optimizer = OPTIMIZERS[name]
     print(f"\n{description}")
     network = build_network(np.random.default_rng(SEED))
     optimizer = make_optimizer(network.parameters)
+    train_loader = DataLoader(*train_data, BATCH_SIZE, random_generator=np.random.default_rng(SEED + 1),
+                              transform=scale)
     start = time.perf_counter()
     try:
-        history = fit(network, SparseCategoricalCrossentropy(), optimizer, X_train, y_train,
-                      epochs=epochs, batch_size=BATCH_SIZE, random_generator=np.random.default_rng(SEED + 1),
-                      validation_data=(X_val, y_val), metrics={"accuracy": accuracy}, verbose=True)
+        history = fit(network, SparseCategoricalCrossentropy(), optimizer, train_loader, epochs=epochs,
+                      validation_data=val_loader, metrics={"accuracy": accuracy}, verbose=True)
     except RuntimeError as error:          # fit reports divergence as RuntimeError
         print(f"  {error}")
         return {"history": None, "seconds": time.perf_counter() - start, "test_accuracy": None, "network": None}
     seconds = time.perf_counter() - start
-    test_accuracy = accuracy(y_test, predict(network, X_test))
+    test_accuracy = accuracy(y_test, predict(network, test_loader))
     return {"history": history, "seconds": seconds, "test_accuracy": test_accuracy, "network": network}
 
 
@@ -172,11 +187,12 @@ def main():
     X_train, X_val, y_train, y_val = train_test_split(
         X_train, y_train, VALIDATION_FRACTION, random_generator=np.random.default_rng(SEED))
     print(f"{len(X_train)} training, {len(X_val)} validation, {len(X_test)} test images")
-    data = (X_train, y_train, X_val, y_val, X_test, y_test)
+    val_loader = DataLoader(X_val, y_val, 1024, transform=scale)
+    test_loader = DataLoader(X_test, y_test, 1024, transform=scale)
 
     results, best_name, best_network = {}, None, None
     for name in names:
-        result = train_one(name, data, arguments.epochs)
+        result = train_one(name, (X_train, y_train), val_loader, test_loader, y_test, arguments.epochs)
         # Only the best network so far is kept, for the confusion matrix at the
         # end; the others are dropped, so at most two networks are in memory.
         network = result.pop("network")
@@ -189,7 +205,7 @@ def main():
     if best_network is None:
         return
     print(f"\nbest by validation accuracy: {OPTIMIZERS[best_name][0]}")
-    matrix = confusion_matrix(y_test, predict(best_network, X_test), 10)
+    matrix = confusion_matrix(y_test, predict(best_network, test_loader), 10)
     print("its confusion matrix on the test set (rows: true digit, columns: predicted digit):")
     print(matrix)
     print("most frequent mistakes:")

@@ -9,7 +9,9 @@ Conventions
 * ``backward(g)`` receives ``g = dL/dy`` and returns ``dL/dx``. For an
   element-wise activation the chain rule gives ``dL/dx_i = g_i * f'(x_i)``,
   i.e. ``g * f'(x)`` element by element.
-* ``backward`` refers to the most recent ``forward`` call.
+* ``backward`` refers to the most recent ``forward`` call. After a forward
+  inside `mlkit.neural_network.module.no_grad` nothing is cached and
+  ``backward`` raises RuntimeError.
 * Everything is computed in float64.
 * No method modifies its arguments in place. In return, callers must not
   modify in place (a) arrays returned by ``forward`` or ``backward`` and
@@ -31,9 +33,12 @@ validation, so subclasses contain only the mathematics.
 Math and derivations: docs/chapters/activations.tex.
 """
 
+import copy
+
 import numpy as np
 
 from mlkit._validation import as_float_array, finite_float
+from mlkit.neural_network.module import Layer, grad_enabled
 
 
 def stable_sigmoid(input_array):
@@ -65,7 +70,7 @@ def stable_sigmoid(input_array):
     return np.where(x >= 0, 1.0 / denominator, exp_of_negative_abs / denominator)
 
 
-class Activation:
+class Activation(Layer):
     """Base class (contract) for activation functions.
 
     Template method: the public `forward` and `backward` do the checks every
@@ -111,6 +116,11 @@ class Activation:
             TypeError: If `input_array` does not contain real numbers.
         """
         input_array = as_float_array(input_array)
+        if not grad_enabled():
+            # _forward stores its caches in the copy, which is dropped here.
+            output = copy.copy(self)._forward(input_array, training)
+            self._input_shape = None        # backward must not use older caches
+            return output
         output = self._forward(input_array, training)
         # Set only after _forward succeeded, so a failed forward (e.g. a
         # Softmax shape error) cannot leave a half-updated cache behind.
@@ -129,12 +139,13 @@ class Activation:
             `upstream_grad` (e.g. for `Linear`), so do not modify it in place.
 
         Raises:
-            RuntimeError: If called before `forward`.
+            RuntimeError: If called before `forward`, or after a forward
+                inside `no_grad`.
             TypeError: If `upstream_grad` does not contain real numbers.
             ValueError: If `upstream_grad` has a different shape.
         """
         if self._input_shape is None:
-            raise RuntimeError("backward() called before forward()")
+            raise RuntimeError("backward() called before forward() (outside no_grad)")
         upstream_grad = as_float_array(upstream_grad)
         if upstream_grad.shape != self._input_shape:
             raise ValueError(

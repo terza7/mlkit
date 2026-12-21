@@ -14,12 +14,12 @@ batches (Section~\ref{sec:minibatches}) and the metrics report the result
 \begingroup
 \raggedright
 \begin{itemize}
-  \item \texttt{predict(network, X, batch\_size=1024)}: the outputs of the
+  \item \texttt{predict(network, X)}: the outputs of the
         network for every row;
   \item \texttt{evaluate(network, loss, X, y, metrics=None)}: the loss and
         the metrics on a data set, without training;
-  \item \texttt{fit(network, loss, optimizer, X, y, epochs=..., batch\_size=32,
-        random\_generator=..., validation\_data=None, metrics=None,
+  \item \texttt{fit(network, loss, optimizer, X, y, epochs=...,
+        batch\_size=..., random\_generator=..., validation\_data=None, metrics=None,
         verbose=False)}: training, returning the history of every epoch.
 \end{itemize}
 \endgroup
@@ -43,7 +43,8 @@ only on row $n$ of $X$, and every activation acts on each row separately
   = \begin{pmatrix} f(X_1) \\ f(X_2) \end{pmatrix},
 \]
 and cutting the input into batches only bounds the memory of one forward
-pass: the cache of a layer holds $B$ rows instead of $N$. A test checks the
+pass (1024 rows by default). It runs inside \code{no_grad}
+(Section~\ref{sec:no-grad}), so no layer keeps arrays of the pass. A test checks the
 equality for seven batch sizes, including $1$, $N - 1$, $N + 1$ and more
 than $N$. This holds only in inference mode: a layer such as batch
 normalization would compute statistics of the batch in training mode.
@@ -134,6 +135,28 @@ initial weights and the same seed, two runs give the same weights; a
 different seed gives different ones. The generator is required, since
 training without shuffling is rarely intended (for data sorted by class,
 every batch would contain a single class).
+
+\subsection{Data loaders}
+\label{sec:loaders}
+
+In all three functions a \code{DataLoader} (Section~\ref{sec:dataloader}) can
+take the place of $X$ and $y$, and of the validation pair:
+\begin{verbatim}
+train = DataLoader(X_train, y_train, batch_size=64,
+                   random_generator=rng, transform=scale)
+val = DataLoader(X_val, y_val, batch_size=1024, transform=scale)
+fit(network, loss, optimizer, train, epochs=10, validation_data=val)
+\end{verbatim}
+The result is the same bit for bit as with arrays converted beforehand; only
+the memory differs. The loader brings its targets, batch size and order, so
+passing \code{y}, \code{batch_size} or \code{random_generator} as well raises
+\code{ValueError}: one of the two would be ignored. So does a training loader
+without a single batch (\code{drop_last} with too few rows).
+
+\paragraph{Loaders for evaluation} must neither shuffle nor drop rows.
+\code{predict} promises output row $n$ for input row $n$, which a shuffled
+loader would break without any error, and \code{drop_last} would leave rows
+out of the reported loss.
 
 \subsection{Divergence}
 \label{sec:divergence}
@@ -241,12 +264,17 @@ that becomes non-finite at a chosen call tests the divergence check.
         \code{test_divergence_is_detected_in_the_batch_where_it_happens}.
   \item \emph{verbose:} one line per epoch, silence by default, aligned
         epoch numbers.
-  \item \emph{Validation:} 20 invalid arguments, each raising before any
+  \item \emph{Validation:} 21 invalid arguments, each raising before any
         weight changes; a failed call draws nothing from the generator;
         invalid metrics:
         \code{test_invalid_arguments_raise_before_the_first_step}.
   \item \emph{No modification:} read-only data through \code{fit},
         \code{evaluate} and \code{predict}.
+  \item \emph{DataLoader:} the same history and weights as with arrays, bit
+        for bit; \code{predict} and \code{evaluate} for three batch sizes;
+        contradictory arguments and unsuitable loaders rejected;
+        \code{predict} keeps no arrays:
+        \code{test_fit_with_loaders_equals_fit_with_arrays_bit_for_bit}.
 \end{enumerate}
 \endgroup
 

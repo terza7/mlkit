@@ -224,7 +224,9 @@ predictable: two iterators created in a row get the first and the second
 permutation of the generator, whichever is consumed first. A call that fails
 draws nothing.
 
-\paragraph{Types.} $X$ is converted to float64, since it is the network input.
+\paragraph{Types.} Batches of $X$ are float64, since they are the network
+input. \code{train_test_split} keeps the dtype of $X$: converting there would
+make \texttt{uint8} images eight times larger before training starts.
 $y$ keeps its dtype, because integer labels for the sparse cross-entropy must stay
 integers. $X$ and $y$ must have at least one dimension and the same number of
 rows. \code{batch_size} must be a positive integer, \code{drop_last} a
@@ -267,8 +269,13 @@ changing them during a pass would break \code{len}.
 
 \paragraph{Why both.} \code{iterate_minibatches} stays: \code{fit} uses it,
 and for float64 data it costs nothing extra. \code{DataLoader} is the tool
-for data kept in a smaller dtype; \code{fit}, \code{evaluate} and
-\code{predict} will accept it in the next step.
+for data kept in a smaller dtype, and \code{fit}, \code{evaluate} and
+\code{predict} accept it in place of the arrays (Section~\ref{sec:loaders}).
+
+\paragraph{Effect on MNIST.} With \texttt{uint8} images from the file to the
+batch, the example holds 66\,MB after loading and splitting instead of
+425\,MB, with a peak of 111\,MB instead of 784\,MB. The training results are
+the same to the last printed digit.
 
 \subsection{Tests}
 \label{sec:data-tests}

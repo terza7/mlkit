@@ -15,14 +15,16 @@ time). The training mode is passed explicitly to every ``forward`` call
 
 Every layer follows the layer protocol: ``forward(X, training)``,
 ``backward(G)`` and a ``parameters`` attribute (an empty tuple for
-activations). A `Network` follows it too, so networks can be nested.
+activations). A `Network` follows it too, so networks can be nested. For
+anything that is not a plain sequence (skip connections, several branches)
+see `mlkit.neural_network.module.Module`.
 
 Math: docs/chapters/network.tex.
 """
 
 from collections.abc import Sequence
 
-import numpy as np
+from mlkit.neural_network.module import Layer, _apply, check_training, grad_enabled
 
 
 def _check_layer(layer, index):
@@ -36,7 +38,7 @@ def _check_layer(layer, index):
         raise TypeError(f"layer {index} ({type(layer).__name__}) has no 'parameters' attribute")
 
 
-class Network:
+class Network(Layer):
     """Ordered sequence of layers with forward and backward passes.
 
     Args:
@@ -96,16 +98,22 @@ class Network:
                 input does not contain real numbers.
             ValueError: (from a layer) if a shape does not fit.
         """
-        if not isinstance(training, (bool, np.bool_)):
-            raise TypeError(f"training must be a bool, got {type(training).__name__}")
+        check_training(training)
         # A failed forward leaves some layers with new caches and some with
         # old ones; backward must not combine them.
         self._forward_done = False
         output = input_array
         for layer in self.layers:
             output = layer.forward(output, training=training)
-        self._forward_done = True
+        self._forward_done = grad_enabled()     # inside no_grad there are no caches
         return output
+
+    def _apply_to(self, value):
+        # Inside a Module every layer is recorded separately, so the same
+        # network can be used several times in one forward pass.
+        for layer in self.layers:
+            value = _apply(layer, value)
+        return value
 
     def backward(self, upstream_grad):
         """Backpropagate: apply every layer's ``backward`` in reverse order.
@@ -122,12 +130,12 @@ class Network:
 
         Raises:
             RuntimeError: If no forward pass has completed since the network
-                was built, or the last forward pass failed.
+                was built, or the last one failed or ran inside `no_grad`.
             ValueError, TypeError: (from a layer) for a wrongly shaped or
                 non-real gradient.
         """
         if not self._forward_done:
-            raise RuntimeError("backward() called before a successful forward()")
+            raise RuntimeError("backward() called before a successful forward() (outside no_grad)")
         gradient = upstream_grad
         for layer in reversed(self.layers):
             gradient = layer.backward(gradient)

@@ -14,7 +14,10 @@ Sections:
     9. Adaptive optimizers: the update rules, reference implementations,
        state, atomicity, scale invariance, convergence and end to end;
        AdaGrad's shrinking steps and AdamW's decoupled weight decay.
+    10. Working in place: stored arrays stay untouched, scalars, memory.
 """
+
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -1402,3 +1405,65 @@ def test_xor_is_learned_faster_than_with_plain_sgd(cls, learning_rate):
     adaptive = loss_after(cls, learning_rate=learning_rate)
     assert adaptive < 0.01
     assert adaptive < loss_after(SGD, learning_rate=0.1) / 20
+
+
+# =============================================================================
+# 10. Working in place on new arrays only
+# =============================================================================
+EVERY = {
+    "sgd": lambda p: SGD(p, 0.1), "momentum": lambda p: SGD(p, 0.1, 0.9),
+    "nesterov": lambda p: SGD(p, 0.1, 0.9, True), "adagrad": AdaGrad, "rmsprop": RMSProp, "adam": Adam,
+    "adamw": AdamW,
+}
+
+
+def stored_arrays(optimizer):
+    """Every array of the optimizer's state."""
+    found = []
+    for state in vars(optimizer).values():
+        if isinstance(state, dict):
+            for entry in state.values():
+                found += [a for a in (entry if isinstance(entry, tuple) else (entry,)) if isinstance(a, np.ndarray)]
+    return found
+
+
+@pytest.mark.parametrize("name", EVERY)
+def test_a_step_never_writes_into_arrays_of_earlier_steps(name):
+    parameter = Parameter([1.0, -2.0, 3.0], "w")
+    optimizer = EVERY[name]([parameter])
+    seen = []
+    for t in range(4):
+        gradient = np.array([0.5, -1.0, 2.0]) * (t + 1)
+        parameter.grad = gradient
+        seen += [(a, a.copy()) for a in [gradient, parameter.grad, parameter.value, *stored_arrays(optimizer)]]
+        optimizer.step()
+        assert not any(np.shares_memory(parameter.value, a) for a in stored_arrays(optimizer))
+    for array, copy in seen:
+        np.testing.assert_array_equal(array, copy)
+
+
+@pytest.mark.parametrize("name", EVERY)
+def test_scalar_parameters_equal_one_element_arrays(name):
+    scalar, vector = Parameter(1.5, "s"), Parameter([1.5], "v")
+    first, second = EVERY[name]([scalar]), EVERY[name]([vector])
+    for g in [0.3, -2.0, 0.7]:
+        scalar.grad, vector.grad = g, [g]
+        first.step()
+        second.step()
+        assert scalar.value.shape == () and scalar.value == vector.value[0]
+
+
+@pytest.mark.parametrize("name, arrays", [
+    ("sgd", 1), ("momentum", 2), ("nesterov", 2), ("adagrad", 3), ("rmsprop", 3), ("adam", 4), ("adamw", 4)])
+def test_a_step_allocates_only_a_few_arrays(name, arrays):
+    parameter = Parameter(np.ones(100_000), "w")
+    optimizer = EVERY[name]([parameter])
+    for _ in range(2):                                 # the second step has a state already
+        parameter.grad = np.ones(100_000)
+        tracemalloc.start()
+        try:
+            optimizer.step()
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    assert peak < (arrays + 0.5) * 800_000

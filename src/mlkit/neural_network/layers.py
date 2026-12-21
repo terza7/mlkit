@@ -12,7 +12,7 @@ separate layers, e.g. ``[Dense(4, 8, ...), ReLU(), Dense(8, 3, ...), Softmax()]`
 Layer protocol (shared with the activations)
 --------------------------------------------
 * ``forward(X, training=False)`` returns the output and caches what
-  ``backward`` needs.
+  ``backward`` needs (nothing inside `mlkit.neural_network.module.no_grad`).
 * ``backward(G)`` receives ``G = dL/dZ`` with exactly the shape of the last
   output, stores the parameter gradients in ``parameter.grad`` and returns
   ``dL/dX``. Calling it before ``forward`` raises RuntimeError.
@@ -29,6 +29,7 @@ import numpy as np
 
 from mlkit._validation import as_float_array, positive_int
 from mlkit.neural_network.initializers import GlorotUniform, Zeros
+from mlkit.neural_network.module import Layer, grad_enabled
 from mlkit.parameter import Parameter
 
 
@@ -43,7 +44,7 @@ def _initial_value(initializer, shape, random_generator, what):
     return value
 
 
-class Dense:
+class Dense(Layer):
     """Fully connected layer ``Z = X W + b``.
 
     Gradients (derivation in docs/chapters/layers.tex), with ``G = dL/dZ``:
@@ -126,8 +127,12 @@ class Dense:
                 f"Dense expects input of shape (n_samples, {self.input_dim}), got {input_array.shape}"
             )
         weights = self.weights.value  # read-only; a later update assigns a new array
-        output = input_array @ weights + self.bias.value
-        self._input, self._forward_weights = input_array, weights
+        output = input_array @ weights
+        output += self.bias.value     # in place: the product is a new array
+        if grad_enabled():
+            self._input, self._forward_weights = input_array, weights
+        else:
+            self._input = self._forward_weights = None
         return output
 
     def backward(self, upstream_grad):
@@ -146,20 +151,22 @@ class Dense:
             np.ndarray: New float64 array ``dL/dX`` of shape ``(n_samples, input_dim)``.
 
         Raises:
-            RuntimeError: If called before `forward`.
+            RuntimeError: If called before `forward`, or after a forward
+                inside `no_grad`.
             TypeError: If `upstream_grad` does not contain real numbers.
             ValueError: If `upstream_grad` has any other shape.
         """
         if self._input is None:
-            raise RuntimeError("backward() called before forward()")
+            raise RuntimeError("backward() called before forward() (outside no_grad)")
         upstream_grad = as_float_array(upstream_grad, "upstream_grad")
         expected_shape = (self._input.shape[0], self.output_dim)
         if upstream_grad.shape != expected_shape:
             raise ValueError(
                 f"upstream_grad shape {upstream_grad.shape} does not match the output shape {expected_shape}"
             )
-        self.weights.grad = self._input.T @ upstream_grad
-        self.bias.grad = upstream_grad.sum(axis=0)
+        # New arrays that nobody else holds: handed over without a copy.
+        self.weights._take_grad(self._input.T @ upstream_grad)
+        self.bias._take_grad(upstream_grad.sum(axis=0))
         return upstream_grad @ self._forward_weights.T
 
     def __repr__(self):

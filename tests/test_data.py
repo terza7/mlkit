@@ -153,11 +153,12 @@ def test_split_uses_exactly_one_permutation_of_the_generator():
     np.testing.assert_array_equal(y_train, order[5:])
 
 
-def test_split_keeps_the_dtype_of_y_and_converts_X():
-    X = np.arange(12, dtype=np.int32).reshape(6, 2)
+@pytest.mark.parametrize("dtype", [np.uint8, np.int32, np.float32, np.float64])
+def test_split_keeps_the_dtypes_of_X_and_y(dtype):
+    X = np.arange(12, dtype=dtype).reshape(6, 2)
     y = np.array([0, 1, 2, 0, 1, 2], dtype=np.int8)
     X_train, X_test, y_train, y_test = train_test_split(X, y, 0.5, random_generator=rng())
-    assert X_train.dtype == X_test.dtype == np.float64
+    assert X_train.dtype == X_test.dtype == dtype
     assert y_train.dtype == y_test.dtype == np.int8
 
 
@@ -666,7 +667,8 @@ def test_dataloader_properties_are_read_only():
     assert loader.batch_size == 3 and type(loader.batch_size) is int
     assert loader.drop_last is True
     assert loader.n_samples == 7
-    for name in ["batch_size", "drop_last", "n_samples"]:
+    assert loader.shuffle is False and DataLoader([[1]], [1], random_generator=rng()).shuffle is True
+    for name in ["batch_size", "drop_last", "n_samples", "shuffle"]:
         with pytest.raises(AttributeError):
             setattr(loader, name, 1)
 

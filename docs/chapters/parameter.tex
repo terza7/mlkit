@@ -98,6 +98,14 @@ allowed, so that a diverging training run is visible rather than hidden;
 \code{AttributeError} instead of a new, silently ignored attribute;
 \code{repr} shows the name, the shape and whether a gradient is set.
 
+\paragraph{Handing over new arrays.} Inside the library a gradient or a new
+value is usually an array that was just computed and that nobody else
+holds; copying it costs time and memory for nothing. The private methods
+\code{_take_grad} and \code{_take_value} store such an array itself and make
+it read-only. They fall back to the checked copy for anything that cannot
+be stored as it is: a view, another dtype, Fortran order. The public
+setters always copy.
+
 \subsection{Tests}
 \label{sec:parameter-tests}
 

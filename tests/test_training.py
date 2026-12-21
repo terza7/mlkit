@@ -9,12 +9,15 @@ Sections:
     6. verbose and the progress line.
     7. Validation: every invalid argument raises before the first step.
     8. Arguments are never modified.
+    9. DataLoader in fit, evaluate and predict; memory of predict.
 """
+
+import tracemalloc
 
 import numpy as np
 import pytest
 
-from mlkit.data import train_test_split
+from mlkit.data import DataLoader, train_test_split
 from mlkit.losses import MSE, SparseCategoricalCrossentropy
 from mlkit.metrics import accuracy, confusion_matrix
 from mlkit.neural_network.activations import ReLU, Softmax, Tanh
@@ -168,7 +171,7 @@ def test_predict_needs_a_sample(X):
     (0, ValueError, "batch_size must be positive"),
     (-3, ValueError, "batch_size must be positive"),
     (2.0, TypeError, "batch_size must be an integer"),
-    (None, TypeError, "batch_size must be an integer"),
+    ("8", TypeError, "batch_size must be an integer"),
 ])
 def test_predict_validates_the_batch_size(batch_size, error, message):
     with pytest.raises(error, match=message):
@@ -467,6 +470,7 @@ def fit_call(**overrides):
     ({"X": np.empty((0, 3)), "y": np.empty((0, 2))}, ValueError, "fit needs at least one training sample"),
     ({"X": 1.0}, ValueError, "at least one dimension"),
     ({"X": [["a", "b", "c"]] * 12}, TypeError, "expected real numbers for X"),
+    ({"y": None}, ValueError, "y is required unless X is a DataLoader"),
     ({"validation_data": np.ones((3, 3))}, TypeError, "validation_data must be a pair"),
     ({"validation_data": (np.ones((3, 3)),)}, TypeError, "validation_data must be a pair"),
     ({"validation_data": (np.ones((3, 3)), np.ones((3, 2)), None)}, TypeError, "must be a pair"),
@@ -475,7 +479,7 @@ def fit_call(**overrides):
     ({"metrics": {"accuracy": accuracy}}, ValueError, "metrics are computed on validation_data"),
     ({"metrics": [accuracy]}, TypeError, "metrics must be a dict of name -> function"),
 ], ids=["epochs_zero", "epochs_float", "batch_zero", "batch_str", "generator_none", "generator_int",
-        "random_state", "verbose_int", "verbose_str", "lengths", "empty", "scalar", "strings", "val_array",
+        "random_state", "verbose_int", "verbose_str", "lengths", "empty", "scalar", "strings", "no_y", "val_array",
         "val_single", "val_triple", "val_lengths", "val_empty", "metrics_without_val", "metrics_list"])
 def test_invalid_arguments_raise_before_the_first_step(overrides, error, message):
     network, call = fit_call(**overrides)
@@ -530,3 +534,88 @@ def test_fit_evaluate_and_predict_do_not_modify_the_data():
     predict(network, X)
     for array, copy in zip(arrays, copies):
         np.testing.assert_array_equal(array, copy)
+
+
+# =============================================================================
+# 9. DataLoader
+# =============================================================================
+def pixels(n_samples=37):
+    g = rng(12)
+    return g.integers(0, 256, size=(n_samples, 3), dtype=np.uint8), g.normal(size=(n_samples, 2))
+
+
+def scale(X_batch):
+    return X_batch / 255
+
+
+@pytest.mark.parametrize("batch_size", [None, 5])
+def test_fit_with_loaders_equals_fit_with_arrays_bit_for_bit(batch_size):
+    X, y = pixels()
+    size = {} if batch_size is None else {"batch_size": batch_size}          # both defaults are 32
+    first, second = regressor(), regressor()
+    with_arrays = fit(first, MSE(), SGD(first.parameters, 0.1), X / 255, y, epochs=3, random_generator=rng(4),
+                      validation_data=(X[:9] / 255, y[:9]), metrics={"m": MSE().value}, **size)
+    with_loaders = fit(second, MSE(), SGD(second.parameters, 0.1),
+                       DataLoader(X, y, random_generator=rng(4), transform=scale, **size), epochs=3,
+                       validation_data=DataLoader(X[:9], y[:9], 9, transform=scale), metrics={"m": MSE().value})
+    assert with_arrays == with_loaders
+    assert_same_weights(first, second)
+
+
+@pytest.mark.parametrize("batch_size", [1, 10, 100])
+def test_predict_and_evaluate_with_a_loader(batch_size):
+    X, y = pixels()
+    network = regressor()
+    loader = DataLoader(X, y, batch_size, transform=scale)
+    np.testing.assert_array_equal(predict(network, loader), predict(network, X / 255, batch_size))
+    metrics = {"first": lambda t, p: float(np.sum(t[0] - p[0]))}
+    assert (evaluate(network, MSE(), loader, metrics=metrics)
+            == evaluate(network, MSE(), X / 255, y, metrics=metrics, batch_size=batch_size))
+
+
+def test_loader_arguments_that_make_no_sense_are_rejected():
+    X, y = pixels(8)
+    network = regressor()
+    before = weights(network)
+    loader = DataLoader(X, y, 4)
+
+    def run(X=loader, y=None, **kwargs):
+        return fit(network, MSE(), SGD(network.parameters, 0.1), X, y, epochs=1, **kwargs)
+
+    for kwargs, message in [
+        ({"y": y}, "already contains the targets"),
+        ({"batch_size": 4}, "its own batch_size"),
+        ({"random_generator": rng()}, "its own random_generator"),
+        ({"X": DataLoader(X, y, 9, drop_last=True)}, "no batches"),
+        ({"validation_data": DataLoader(X, y, random_generator=rng())}, "every row in its order"),
+        ({"validation_data": DataLoader(X, y, drop_last=True)}, "every row in its order"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            run(**kwargs)
+    with pytest.raises(ValueError, match="its own batch_size"):
+        predict(network, loader, 4)
+    with pytest.raises(ValueError, match="already contains the targets"):
+        evaluate(network, MSE(), loader, y)
+    with pytest.raises(ValueError, match="y is required"):
+        evaluate(network, MSE(), X)
+    for bad in [DataLoader(X, y, random_generator=rng()), DataLoader(X, y, 4, drop_last=True)]:
+        with pytest.raises(ValueError, match="every row in its order"):
+            predict(network, bad)
+        with pytest.raises(ValueError, match="every row in its order"):
+            evaluate(network, MSE(), bad)
+    for value, parameter in zip(before, network.parameters):
+        np.testing.assert_array_equal(parameter.value, value)
+
+
+@pytest.mark.parametrize("as_loader", [False, True])
+def test_predict_keeps_no_arrays_in_the_network(as_loader):
+    network = Network([Dense(50, 50, random_generator=rng()), ReLU()] * 1 + [Dense(50, 1, random_generator=rng())])
+    X = np.ones((5000, 50))
+    data = DataLoader(X, np.zeros(5000), 5000) if as_loader else X
+    tracemalloc.start()
+    try:
+        output = predict(network, data, None if as_loader else 5000)
+        kept = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    assert kept < 2 * output.nbytes + 50_000           # one cached hidden layer alone would be 2 MB

@@ -1,0 +1,189 @@
+% Documents src/mlkit/neural_network/module.py.
+\section{Free-form networks (\texttt{module.py})}
+\label{sec:module}
+
+\subsection{Idea of the file}
+
+A \code{Network} (Section~\ref{sec:network}) is a chain: every layer gets
+the output of the previous one. Many architectures are not chains. A
+residual block adds its input to its output, two branches are computed from
+the same input and joined, one layer is used twice. A \code{Module} is a
+network written as ordinary code:
+\begin{verbatim}
+class Residual(Module):
+    def __init__(self, rng):
+        self.hidden = Dense(8, 8, random_generator=rng)
+        self.relu = ReLU()
+        self.output = Dense(8, 3, random_generator=rng)
+        self.softmax = Softmax()
+
+    def forward(self, x):
+        h = self.relu(self.hidden(x))
+        return self.softmax(self.output(h + x))
+
+network = Residual(rng)
+history = fit(network, loss, Adam(network.parameters), X, y,
+              epochs=10, random_generator=rng)
+\end{verbatim}
+There is no \code{backward} to write. The file also contains the operations
+\code{add} (or \texttt{+}) and \code{concat}, and \code{no_grad}, which
+switches off everything that is kept only for the backward pass.
+
+\subsection{Backpropagation through a graph}
+\label{sec:tape}
+
+A forward pass computes values $v_0, v_1, \dots, v_m$, where $v_0 = X$ is the
+input and every other $v_k$ is the result of one operation (a layer,
+\code{add} or \code{concat}) applied to \emph{earlier} values. Let $L$ be the
+loss, a function of the output value, and
+$\bar v_k = \partial L/\partial v_k$. If $v_k$ is used by the operations that
+compute $v_j$, $j \in S(k)$, the multivariate chain rule gives
+\begin{equation}
+  \label{eq:tape}
+  \bar v_k = \sum_{j \in S(k)}
+     \Bigl(\frac{\partial v_j}{\partial v_k}\Bigr)^{\!\top} \bar v_j ,
+\end{equation}
+with one term per use (two for $v_k + v_k$). The product with the transposed
+Jacobian is exactly what the \code{backward} of a layer computes. In a chain
+every sum has one term, and~\eqref{eq:tape} is the backward pass of
+\code{Network}.
+
+\paragraph{The tape.} While \code{forward} runs, each operation is appended to
+a list, the \emph{tape}: its backward function, the indices of its inputs and
+the index of its output. \code{backward} walks through the list in reverse,
+takes the finished $\bar v_j$ of the output, and adds each result to the
+gradient of the corresponding input.
+
+\paragraph{Why the reverse order is right.} $\bar v_j$ must be complete before
+it is passed on. Every operation that uses $v_j$ needs $v_j$ to exist, so it
+was recorded \emph{after} the operation that computed $v_j$; in reverse it
+comes \emph{before} it. All terms of~\eqref{eq:tape} are therefore added when
+the operation of $v_j$ is reached. No sorting of the graph is needed, and
+Python control flow (loops, conditions) needs no special treatment: the tape
+contains what actually ran.
+
+\paragraph{The operations.}
+\begin{itemize}
+  \item \code{add}: $v = a + b$ gives $\bar a = \bar b = \bar v$. This is the
+        reason for skip connections: the gradient reaches the input
+        unchanged, however small the gradient through the other branch is.
+  \item \code{concat}: $v = (a \mid b)$ side by side gives
+        $\bar v = (\bar a \mid \bar b)$, cut at the same columns.
+\end{itemize}
+
+\paragraph{Layers used several times.} If a parameter $\theta$ is used in
+several places, its gradient is the sum over the uses, again by the chain
+rule. For $y = w(wx)$ with $w = 2$, $x = 3$ it is
+$\partial y/\partial w = wx + wx = 12$. The tape collects the gradient of
+every call and adds them.
+
+\paragraph{Unused parameters.} A parameter that did not influence the output
+of this pass has the gradient $0$, and that is what it gets. The old value
+would be wrong, and \code{None} would make \code{optimizer.step} raise.
+
+\subsection{Forward passes without gradients}
+\label{sec:no-grad}
+
+Every layer keeps arrays for its backward pass (\code{Dense} its input, the
+activations their input, output or a mask). For a prediction they are
+useless, but they stay in memory until the next forward pass. Inside
+\begin{verbatim}
+with no_grad():
+    outputs = network.forward(X)
+\end{verbatim}
+nothing is kept, and \code{backward} afterwards raises \code{RuntimeError}
+(also if an older cache existed: the gradient would belong to another
+input). For $6400$ rows in one batch through the MNIST network, 21.6\,MB
+stayed allocated after \code{predict} before; now nothing does. \code{predict}
+and \code{evaluate} use \code{no_grad} themselves, hence also the validation
+in \code{fit}.
+
+\paragraph{Not the same as \texttt{training=False}.} The flag
+\code{training} decides \emph{what} is computed (dropout on or off),
+\code{no_grad} whether gradients can follow. Gradients in inference mode are
+needed, e.g.\ to see which pixels decided a prediction, or for a gradient
+check of a network with dropout.
+
+\subsection{Design decisions}
+\label{sec:module-design}
+
+\paragraph{A \texttt{Value} instead of an array.} Inside \code{forward}, $x$
+is a \code{Value}: an array plus its place on the tape. If it were a plain
+array, \code{np.exp(x)} would work and return an array the tape knows nothing
+about; its gradient would be missing without any error. A \code{Value}
+refuses NumPy functions and operators other than \texttt{+} with
+\code{TypeError}. \code{value.data} is there for looking at the array;
+returning something computed from it raises, because it is not a \code{Value}.
+
+\paragraph{A tape of layers, not of numbers.} Full automatic differentiation
+records every multiplication and needs a derivative for each NumPy function.
+Here the units are layers whose gradients are derived in this document and
+tested, so the file stays small. The price: a new operation needs a layer
+with a \code{backward}.
+
+\paragraph{One \texttt{forward} for both sides.} \code{Module} wraps the
+\code{forward} of every subclass. With an array it starts a tape, runs the
+code and returns an array; with a \code{Value}, i.e.\ inside another module,
+it only runs the code, on the tape of the outer module. A module therefore
+follows the layer protocol, and \code{fit}, \code{predict}, the optimizers,
+the gradient check and \code{Network} work with it unchanged.
+
+\paragraph{Snapshots of the layers.} A layer remembers only its last forward
+pass. After each call the tape stores a shallow copy of the layer: the copy
+keeps the caches of this call and shares the \code{Parameter} objects. No
+array is copied. This is safe because layers replace their caches and never
+modify them. A \code{Network} inside a module is recorded layer by layer, so
+it can be reused too.
+
+\paragraph{Parameters} are collected from the attributes, also inside lists,
+tuples and dictionaries, each once and in order of creation. A layer that is
+used but not stored (created inside \code{forward}, for example) would never
+be trained, so it raises \code{ValueError}.
+
+\paragraph{\texttt{no\_grad}} is a context, not an argument, because it
+concerns every layer of a pass and layers written later. It is stored in a
+\code{ContextVar}, so one thread does not switch off the gradients of
+another, and it is restored when the block ends with an error.
+
+\subsection{Tests}
+\label{sec:module-tests}
+
+The tests are in \code{tests/test_module.py}.
+
+\begingroup
+\raggedright
+\begin{enumerate}
+  \item \emph{no\_grad:} the same output for \code{Dense}, every activation,
+        \code{Network} and \code{Module}; no arrays kept; \code{backward}
+        refused even with an older cache; restored after nesting and errors;
+        other threads unaffected; gradients with \code{training=False}:
+        \code{test_no_grad_gives_the_same_output_and_blocks_backward}.
+  \item \emph{Calls:} \code{layer(X)} equals \code{layer.forward(X)}; the mode
+        reaches every nested layer.
+  \item \emph{Against Network:} a sequential module gives the same outputs
+        and gradients bit for bit.
+  \item \emph{Graphs:} hand examples (skip connection, $w(wx)$, $x + x$,
+        \code{concat}) and seven graphs against finite differences: residual,
+        branches, shared layer, shared softmax with fan-out, shared network,
+        shared module, module inside a network; control flow that changes
+        between calls; repeated \code{backward}; \code{super().forward}:
+        \code{test_gradients_match_finite_differences}.
+  \item \emph{Parameters:} order, containers, no duplicates; \code{repr}.
+  \item \emph{Mistakes:} 14 wrong ways to write \code{forward}, values of
+        another pass, wrong shapes, \code{backward} without \code{forward}:
+        \code{test_mistakes_in_forward_raise}.
+  \item \emph{Training:} a residual classifier above 95\,\% with \code{fit};
+        unused layers do not disturb the optimizer.
+\end{enumerate}
+\endgroup
+
+\paragraph{Mutation testing.} 68 bugs were injected into this file and the
+code changed together with it (layers, \code{Parameter}, optimizers, data and
+training): \code{no_grad} without effect or not restored, no snapshots, the
+tape replayed forwards, gradients overwritten instead of added or added in
+place, \code{concat} cut at the wrong columns, every missing check, stored
+optimizer state modified, views stored in a \code{Parameter}, and others. All
+make a test fail. Three were missed at first and led to better tests: a
+contiguous view stored in a \code{Parameter}, and two checks (gradient shape
+in \code{Module}, \code{backward} after \code{no_grad} in \code{Network})
+that an inner layer happened to repeat.
