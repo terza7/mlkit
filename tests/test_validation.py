@@ -190,3 +190,30 @@ def test_class_labels_does_not_modify_its_argument():
     labels.flags.writeable = False
     class_labels(labels, 3)
     np.testing.assert_array_equal(labels, [2.0, 0.0])
+
+
+@pytest.mark.parametrize("labels", [[0, 99], [5], [0], np.array([10**6], dtype=np.uint32), [3.0, 7.0], []],
+                         ids=["two", "one", "zero", "large_unsigned", "whole_floats", "empty"])
+def test_class_labels_without_n_classes_has_no_upper_bound(labels):
+    result = class_labels(labels, None)
+    np.testing.assert_array_equal(result, np.asarray(labels, dtype=np.intp))
+    assert result.dtype == np.intp
+
+
+@pytest.mark.parametrize("labels, message", [
+    ([-1], "labels must be non-negative, got values in \\[-1, -1\\]"),
+    ([-1, 2], "labels must be non-negative, got values in \\[-1, 2\\]"),
+    ([4, -3.0], "must be non-negative"),
+], ids=["single", "mixed", "float"])
+def test_class_labels_without_n_classes_rejects_negative_labels(labels, message):
+    with pytest.raises(ValueError, match=message):
+        class_labels(labels, None)
+
+
+def test_class_labels_without_n_classes_keeps_every_other_check():
+    with pytest.raises(TypeError, match="labels must be integers"):
+        class_labels([True], None)
+    with pytest.raises(ValueError, match="whole numbers"):
+        class_labels([0.5], None)
+    with pytest.raises(ValueError, match="shape \\(N,\\)"):
+        class_labels([[0]], None)

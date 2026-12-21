@@ -122,21 +122,27 @@ def class_labels(labels, n_classes, name="labels"):
     Args:
         labels (array_like): Class indices, shape (N,). Integers, or floats
             that are whole numbers (e.g. 3.0). N = 0 is allowed.
-        n_classes (int): Number of classes K; checked with `positive_int`.
+        n_classes (int or None): Number of classes K; checked with
+            `positive_int`. None means no upper bound: the labels must then
+            only be non-negative (used when K is not known, e.g. by
+            `mlkit.metrics.accuracy` on two label arrays).
         name (str, optional): Argument name used in error messages.
 
     Returns:
-        np.ndarray: New ``np.intp`` array of shape (N,) with values in [0, K).
+        np.ndarray: New ``np.intp`` array of shape (N,) with values in
+        [0, K), or only >= 0 if `n_classes` is None.
 
     Raises:
         TypeError: If `n_classes` is not an integer, or `labels` are not
             numbers (dtype kind not in "iuf": bools, strings, complex and
             objects are rejected).
         ValueError: If `n_classes` is not positive, `labels` is not 1-D,
-            contains a value that is not a whole number (1.5, NaN, inf) or a
-            value outside [0, n_classes).
+            contains a value that is not a whole number (1.5, NaN, inf), a
+            value outside [0, n_classes), or (with `n_classes` None) a
+            negative value.
     """
-    n_classes = positive_int(n_classes, "n_classes")
+    if n_classes is not None:
+        n_classes = positive_int(n_classes, "n_classes")
     labels = np.asarray(labels)
     # Bools are rejected on purpose: True/False are not class indices.
     if labels.dtype.kind not in "iuf":
@@ -146,8 +152,14 @@ def class_labels(labels, n_classes, name="labels"):
     if labels.dtype.kind == "f" and not np.all(np.isfinite(labels) & (labels == np.round(labels))):
         raise ValueError(f"{name} must be whole numbers")
     # np.any of an empty array is False, so N = 0 passes; min/max are only
-    # evaluated (for the message) when there are values.
-    if np.any((labels < 0) | (labels >= n_classes)):
+    # evaluated (for the message) when there are values. Without n_classes
+    # only the lower bound can be checked.
+    if n_classes is None:
+        if np.any(labels < 0):
+            raise ValueError(
+                f"{name} must be non-negative, got values in [{labels.min()}, {labels.max()}]"
+            )
+    elif np.any((labels < 0) | (labels >= n_classes)):
         raise ValueError(
             f"{name} must be in [0, {n_classes}), got values in [{labels.min()}, {labels.max()}]"
         )

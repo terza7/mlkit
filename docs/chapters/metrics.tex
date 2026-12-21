@@ -1,0 +1,367 @@
+% Documents src/mlkit/metrics.py and class_labels(n_classes=None) in src/mlkit/_validation.py.
+\section{Metrics (\texttt{metrics.py})}
+\label{sec:metrics}
+
+\subsection{Idea of the file}
+
+The loss is what the optimizer minimizes. It must be differentiable, and
+its value, e.g.\ a cross-entropy of $0.31$, says little to a person. A
+\emph{metric} answers the question a person asks (``how many digits are
+recognized correctly?''). It does not need a gradient, so it may count,
+compare and sort. The file contains\par
+% Ragged right: the long signatures cannot be hyphenated.
+\begingroup
+\raggedright
+\begin{itemize}
+  \item classification metrics: \texttt{accuracy(y\_true, y\_pred)},
+        \texttt{confusion\_matrix(y\_true, y\_pred, n\_classes)},
+        \texttt{precision\_recall(...)}, \texttt{f1\_score(...)},
+        \texttt{log\_loss(y\_true, probabilities)} and the binary
+        \texttt{roc\_auc(y\_true, scores)};
+  \item regression metrics: \texttt{mean\_squared\_error},
+        \texttt{root\_mean\_squared\_error}, \texttt{mean\_absolute\_error},
+        \texttt{mean\_absolute\_percentage\_error} and \texttt{r2\_score}, all
+        with the arguments \texttt{(y\_true, y\_pred)}.
+\end{itemize}
+\endgroup
+Every metric that returns one number returns a Python \code{float}, like the
+\code{value} of a loss; per-class metrics return a new float64 array of
+shape $(K,)$.
+
+\subsection{Labels or scores}
+\label{sec:metrics-input}
+
+The classification metrics (except \code{log_loss} and \code{roc_auc}) accept
+the predictions in two forms:
+\begin{itemize}
+  \item labels, shape $(N,)$, checked by \code{class_labels} like the true
+        labels;
+  \item scores, shape $(N, K)$: probabilities, one-hot rows or logits. The
+        predicted class of sample $n$ is
+        \[
+          \hat y_n = \operatorname*{arg\,max}_k s_{nk},
+        \]
+        and the number of columns is the number of classes $K$.
+\end{itemize}
+So the output of \code{network.forward} can be passed directly. Only the
+order within a row matters, so a softmax output and its logits give the same
+predictions.
+
+\paragraph{Ties and special values.} On a tie the first (lowest) class wins,
+as in \code{np.argmax}; a test fixes this rule. An infinite score is a valid
+maximum or minimum. A NaN score is rejected: \code{np.argmax} returns the
+position of the first NaN, so a network whose output has diverged would seem
+to predict a class, and its accuracy would look like an ordinary number.
+
+\paragraph{Number of classes.} \code{_true_and_predicted} reads $y_{\text{pred}}$
+first. If it holds scores, $K$ is its number of columns (and must equal
+\code{n_classes} if that is given), and the true labels are then checked
+against this $K$. With two label arrays and no \code{n_classes}, $K$ is
+unknown; \code{class_labels} with \code{n_classes=None} then checks only that
+the labels are non-negative integers. This is enough for the accuracy, which
+compares labels and never needs $K$.
+
+\paragraph{Lengths.} Both arrays must have the same number of samples $N$;
+otherwise \code{ValueError} names both lengths.
+
+\subsection{Accuracy}
+\label{sec:accuracy}
+
+\[
+  \mathrm{acc} = \frac1N \sum_{n=1}^N [\hat y_n = y_n] \in [0, 1].
+\]
+For $N = 0$ this is $0/0$, so an empty set raises \code{ValueError} rather
+than returning NaN. Accuracy is easy to read but hides two things: \emph{which}
+classes are confused, and how the result depends on class frequencies. With
+95\,\% of the samples in one class, always predicting that class gives an
+accuracy of $0.95$ and is useless. The next metrics show this.
+
+\subsection{Confusion matrix}
+\label{sec:confusion}
+
+\[
+  C_{ij} = \#\{\, n : y_n = i,\ \hat y_n = j \,\}, \qquad
+  C \in \mathbb{N}^{K \times K}.
+\]
+Row $i$ holds the samples of class $i$, column $j$ the samples predicted as
+$j$, and the diagonal the correct predictions. Hence
+\[
+  \sum_{i,j} C_{ij} = N, \qquad
+  \sum_j C_{ij} = \#\{n : y_n = i\}, \qquad
+  \sum_i C_{ij} = \#\{n : \hat y_n = j\}, \qquad
+  \mathrm{acc} = \frac{\operatorname{tr} C}{N}.
+\]
+Swapping the arguments transposes $C$. For the example
+$y = (0, 1, 2, 2, 1)$, $\hat y = (0, 2, 2, 2, 1)$:
+\[
+  C = \begin{pmatrix} 1 & 0 & 0 \\ 0 & 1 & 1 \\ 0 & 0 & 2 \end{pmatrix},
+  \qquad \mathrm{acc} = \tfrac45 .
+\]
+
+\paragraph{Counting without a loop.} The pair $(i, j)$ is encoded as the single
+number $c = iK + j$. This is a bijection from $\{0..K-1\}^2$ to
+$\{0..K^2-1\}$ (the digits of $c$ in base $K$), so counting the pairs is
+counting the codes:
+\texttt{np.bincount(K * true + pred, minlength=K**2)}. Code
+$iK + j$ is entry $K i + j$ of the counts, which is exactly entry $(i, j)$
+after the row-major reshape to $(K, K)$. Without \code{minlength},
+\code{bincount} stops at the largest code that occurs, so the array would be
+too short whenever the pair $(K-1, K-1)$ is missing.
+
+\paragraph{\texttt{n\_classes} is required.} If $K$ were taken from the data,
+a test batch without the last class would give a smaller matrix, and the
+matrices of two batches could not be added. With a fixed $K$ the matrix is
+additive: the matrix of a data set is the sum of the matrices of its parts,
+which a test checks. For $N = 0$ the result is the zero matrix.
+
+\subsection{Precision, recall and F1}
+\label{sec:precision-recall}
+
+For class $k$,
+\[
+  P_k = \frac{C_{kk}}{\sum_i C_{ik}}, \qquad
+  R_k = \frac{C_{kk}}{\sum_j C_{kj}}.
+\]
+\emph{Precision} is the fraction of the samples predicted as $k$ that are of
+class $k$; \emph{recall} is the fraction of the samples of class $k$ that
+were found. In the example $P = (1, 1, \tfrac23)$ and
+$R = (1, \tfrac12, 1)$. Swapping the arguments transposes $C$, which swaps
+precision and recall.
+
+\paragraph{Undefined values.} A class that is never predicted has precision
+$0/0$, a class without samples has recall $0/0$. These entries are NaN: there
+is no correct value, and $0$ would be wrong (a class without samples was not
+``badly found''). Since $C_{kk}$ is part of both row $k$ and column $k$, a
+zero denominator always has a zero numerator, so only $0/0$ occurs, never
+$x/0$ with $x \ne 0$. The division runs under
+\code{np.errstate(invalid="ignore")} and gives no warning. A class that is
+predicted but has no correct predictions has $P_k = 0$, not NaN.
+
+\paragraph{F1.} The harmonic mean of precision and recall,
+\[
+  F_k = \frac{2 P_k R_k}{P_k + R_k}
+      = \frac{2 C_{kk}}{\sum_j C_{kj} + \sum_i C_{ik}} ,
+\]
+where the second form follows by inserting the definitions and multiplying
+numerator and denominator by both sums. The implementation uses it: it is
+$0$, not $0/0$, when $P_k = R_k = 0$ (the class has samples or predictions,
+but none correct), and it is NaN only when the class neither occurs nor is
+predicted. The harmonic mean is small whenever either value is small:
+$P = 1$, $R = 0.01$ give $F \approx 0.02$, whereas the arithmetic mean would
+be $0.505$. A high F1 therefore needs both. Since $F_k$ is symmetric in row
+and column sums, it does not change when the arguments are swapped.
+
+\subsection{Log loss}
+\label{sec:log-loss}
+
+\[
+  \mathrm{logloss} = -\frac1N \sum_{n=1}^N \ln p_{n, y_n},
+\]
+the mean negative log-probability of the true class. This is the sparse
+categorical cross-entropy (Section~\ref{sec:crossentropy}), and
+\code{log_loss} calls \code{SparseCategoricalCrossentropy().value} instead of
+repeating the formula. The clipping of probabilities and the validation are
+then the same as in training, and a correction of the loss reaches the
+metric automatically. Unlike the accuracy, it measures confidence: a
+correct prediction with probability $0.99$ costs $0.01$, one with $0.6$
+costs $0.51$, and a confident wrong one costs much more. Because of the
+clipping, a true class of probability $0$ gives the finite value
+$-\ln 10^{-12} \approx 27.6$.
+
+\subsection{ROC-AUC}
+\label{sec:roc-auc}
+
+A binary classifier with a score $s$ (e.g.\ a sigmoid output) predicts
+``positive'' when $s$ exceeds a threshold. Every threshold gives a
+true-positive rate and a false-positive rate; the ROC curve joins these
+points for all thresholds, and AUC is the area under it. It does not depend
+on a threshold, and it equals the probability that a random positive sample
+gets a higher score than a random negative one:
+\[
+  \mathrm{AUC} = \frac{1}{n_+ n_-}
+    \sum_{a \in \text{pos}} \sum_{b \in \text{neg}}
+    \Bigl( [s_a > s_b] + \tfrac12 [s_a = s_b] \Bigr).
+\]
+$1$ is a perfect ranking, $0.5$ is random guessing (and every constant
+score), $0$ a perfectly inverted ranking. Only the order of the scores
+enters, so any strictly increasing transformation (scaling, \code{exp}, a
+sigmoid) leaves AUC unchanged, and negating the scores gives
+$1 - \mathrm{AUC}$.
+
+\paragraph{From pairs to ranks.} The double sum costs $O(n_+ n_-)$. Rank all
+$N$ scores $1, \dots, N$ in increasing order, a group of tied scores getting
+the mean of the ranks it occupies. Without ties, the rank of a positive
+sample $a$ is $1 + {}$(number of smaller scores), and these smaller scores
+are negative or positive:
+\[
+  r_a = 1 + \#\{b \in \text{neg} : s_b < s_a\}
+          + \#\{a' \in \text{pos} : s_{a'} < s_a\}.
+\]
+Summed over all positives, the last term runs through
+$0 + 1 + \dots + (n_+ - 1) = n_+(n_+ - 1)/2$, so
+\[
+  R_+ = \sum_{a \in \text{pos}} r_a
+      = n_+ + U + \frac{n_+(n_+ - 1)}{2},
+  \qquad
+  \mathrm{AUC} = \frac{U}{n_+ n_-}
+               = \frac{R_+ - n_+(n_+ + 1)/2}{n_+ n_-},
+\]
+where $U$ is the number of pairs with $s_a > s_b$ (the Mann--Whitney $U$
+statistic). With average ranks, a tie between a positive and a negative
+sample adds $\tfrac12$ to $U$, exactly as in the definition. Sorting makes
+the whole computation $O(N \log N)$.
+
+\paragraph{Average ranks without a loop.} \code{np.unique} returns the sorted
+distinct values with their counts $c_v$ and, for every sample, the index of
+its value. A value with $b_v$ smaller scores occupies ranks
+$b_v + 1, \dots, b_v + c_v$, with mean
+\[
+  b_v + \frac{c_v + 1}{2}, \qquad b_v = \sum_{w < v} c_w,
+\]
+and $b_v$ is a cumulative sum of the counts minus the count itself. For the
+scores $(0.1, 0.4, 0.4, 0.9)$ the ranks are $(1, 2.5, 2.5, 4)$.
+
+\paragraph{Validation.} The labels must be $0$ or $1$ (\code{class_labels}
+with $K = 2$), the scores real numbers of the same shape $(N,)$ and not NaN
+(every comparison with NaN is false, so it has no place in the order). If
+one class is missing, there are no pairs and AUC is $0/0$; this raises
+\code{ValueError}.
+
+\subsection{Regression metrics}
+\label{sec:regression-metrics}
+
+For targets $y$ and predictions $\hat y$ of the same shape, $(N,)$ or
+$(N, M)$, with errors $e = \hat y - y$ and means over all elements:
+\[
+  \mathrm{MSE} = \overline{e^2}, \qquad
+  \mathrm{RMSE} = \sqrt{\mathrm{MSE}}, \qquad
+  \mathrm{MAE} = \overline{|e|}, \qquad
+  \mathrm{MAPE} = \overline{|e| / |y|}.
+\]
+MSE and MAE equal the losses of Section~\ref{sec:regression-losses}; as metrics
+they also accept 1-D arrays. RMSE is in the units of the targets (an RMSE of
+$50$ means errors of about $50$ of those units), and \code{root_mean_squared_error}
+calls \code{mean_squared_error} rather than repeating it. MAE weighs an error
+of $10$ ten times an error of $1$, MSE a hundred times, so MAE is less
+sensitive to outliers. MAPE is a fraction ($0.05$ is 5\,\%), does not depend
+on the scale of the targets, and is undefined for a target $0$, which raises
+\code{ValueError}.
+
+\paragraph{Square, then average.} $\overline{e^2} \ne \bar e^{\,2}$: errors
+$(+1, -1)$ have $\overline{e^2} = 1$ but $\bar e^{\,2} = 0$. The second form
+lets errors of opposite sign cancel and reports a perfect model; a test
+checks this case.
+
+\paragraph{$R^2$.} With
+$\mathrm{SS}_{\text{res}} = \sum_n (y_n - \hat y_n)^2$ and
+$\mathrm{SS}_{\text{tot}} = \sum_n (y_n - \bar y)^2$,
+\[
+  R^2 = 1 - \frac{\mathrm{SS}_{\text{res}}}{\mathrm{SS}_{\text{tot}}} .
+\]
+$\mathrm{SS}_{\text{tot}}$ is the residual sum of the model that always
+predicts the mean $\bar y$, so $R^2$ compares the model with that baseline:
+$1$ is a perfect fit, $0$ is as good as the mean, and a model worse than the
+mean has $R^2 < 0$ (there is no lower bound). For targets of shape $(N, M)$,
+$R^2$ is computed per column (each with its own mean) and the $M$ values are
+averaged, so a column with large values does not dominate. A 1-D target is
+reshaped to $(N, 1)$, so there is a single code path.
+
+A constant column has $\mathrm{SS}_{\text{tot}} = 0$, and $R^2$ is $0/0$ (a
+perfect prediction) or $-\infty$ (any error). Neither says anything about the
+model, so the column's $R^2$ is NaN, and so is the average. Here, unlike for
+precision, $x/0$ with $x \ne 0$ does occur, so both \code{divide} and
+\code{invalid} are silenced while the result is replaced by NaN.
+
+\paragraph{Shapes must be equal.} NumPy broadcasting would subtract a $(N, 1)$
+prediction from a $(N,)$ target as an $(N, N)$ array of all pairwise
+differences. The result is a number of the expected size and wrong, without
+any error. \code{_regression_arrays} therefore requires equal shapes; it
+checks that $y$ is a non-empty array of one or two dimensions, and $\hat y$
+then needs no checks of its own.
+
+\subsection{Design decisions}
+\label{sec:metrics-design}
+
+\paragraph{Reuse.} Precision, recall and F1 are divisions on the confusion
+matrix; RMSE is the root of MSE; the log loss is the cross-entropy. Each
+formula exists once.
+
+\paragraph{Validation once per call.} The helper
+\code{_true_and_predicted} accepts \code{None} as the number of classes,
+for the accuracy. \code{confusion_matrix} therefore checks \code{n_classes}
+itself, and \code{None} raises \code{TypeError} there. The helper
+does not check it again: mutation testing showed that a second check could
+never fail, and it was removed.
+
+\paragraph{NaN versus error.} Where the result of a whole metric is undefined
+(accuracy of nothing, AUC with one class, MAPE with a target $0$), the
+function raises. Where only one entry of an array is undefined (a class
+without samples, a constant column), that entry is NaN and the others stay
+usable.
+
+\paragraph{No modification.} No argument is modified; every returned array is
+new.
+
+\subsection{Tests}
+\label{sec:metrics-tests}
+
+The tests are in \code{tests/test_metrics.py}; \code{class_labels} with
+\code{n_classes=None} is tested in \code{tests/test_validation.py}.
+
+% Ragged right: long test names break after "_" without stretching the lines.
+\begingroup
+\raggedright
+\begin{enumerate}
+  \item \emph{Hand example:} accuracy, confusion matrix, precision and recall
+        of the example above.
+  \item \emph{Labels or scores:} scores give the same results as their
+        argmax labels, one-hot rows, logits, integer and boolean score
+        matrices, ties to the first class, infinite scores, NaN rejected by
+        every metric, the number of columns checked against
+        \code{n_classes}:
+        \code{test_scores_give_the_same_results_as_their_argmax_labels}.
+  \item \emph{Accuracy:} against direct counting, extremes, Python
+        \code{float}, no $K$ needed, empty set rejected.
+  \item \emph{Confusion matrix:} against a naive loop for $K = 1, 2, 5, 10$,
+        the sums and the trace, transposition, additivity over batches, the
+        last pair $(K-1, K-1)$, missing classes, $N = 0$:
+        \code{test_confusion_matrices_of_two_batches_add_up}.
+  \item \emph{Precision and recall:} against the definitions, swapped by
+        swapping the arguments, NaN for $0/0$ without a warning, $0$ (not
+        NaN) for a predicted class without samples.
+  \item \emph{Validation:} ten invalid inputs for every metric, lengths,
+        labels outside $[0, K)$, an invalid or missing \code{n_classes}.
+  \item \emph{No modification:} read-only arguments, new outputs.
+  \item \emph{F1:} the harmonic mean of $P$ and $R$, $0$ when both are $0$,
+        NaN only without samples and predictions, $F \approx 0.02$ for
+        $P = 1$, $R = 0.01$, symmetry.
+  \item \emph{Log loss:} equal to the sparse cross-entropy, rewards
+        confidence, finite for probability $0$.
+  \item \emph{ROC-AUC:} against counting all pairs for 12 random cases, many
+        of them with ties, the extremes $1$, $0$ and $0.5$, invariance under
+        monotone transformations and sample order, $1 - \mathrm{AUC}$ for
+        negated scores, one class and every invalid input rejected:
+        \code{test_roc_auc_matches_counting_all_pairs}.
+  \item \emph{Regression:} a hand example, square before averaging, equality
+        with the formulas and the losses, units of RMSE, outliers in MAE and
+        MSE, relative MAPE and target $0$, $R^2$ of a perfect model, of the
+        mean and of a worse model, per-column averaging, NaN for a constant
+        column, broadcastable shapes rejected:
+        \code{test_mse_squares_before_averaging},
+        \code{test_regression_metrics_validation}.
+\end{enumerate}
+\endgroup
+
+\paragraph{Mutation testing.} 57 bugs were injected into \code{metrics.py} and
+\code{class_labels}: \code{argmin} instead of \code{argmax}, ties to the last
+class, NaN accepted, the confusion matrix transposed or counted without
+\code{minlength}, precision and recall swapped, NaN replaced by $0$, missing
+\code{errstate}, F1 without the factor $2$, AUC with ordinal ranks instead of
+average ranks or a wrong correction term, MSE as $\bar e^{\,2}$, RMSE without
+the root, MAE without the absolute value, $R^2$ around $0$ instead of the
+mean or pooled over columns, MAPE divided by the prediction, broadcastable
+shapes accepted, every missing check, and others. 55 make a test fail. The
+other two were equivalent: the check of \code{n_classes} in
+\code{_true_and_predicted} and the check of the shape of $\hat y$ in
+\code{_regression_arrays} could never fail, because the caller or the
+shape comparison already covered them. Both checks were removed.
