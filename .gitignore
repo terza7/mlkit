@@ -16,3 +16,11 @@ dist/
 
 # PDF in docs
 docs/*.pdf
+
+# MNIST example: downloaded data (about 11 MB)
+examples/mnist/data/
+
+# Notes for where to proceed with a project
+ROADMAP.md
+
+tests/test_mnist_example.py
