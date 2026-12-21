@@ -1,0 +1,261 @@
+% Documents src/mlkit/neural_network/training.py.
+\section{Training loop (\texttt{training.py})}
+\label{sec:training}
+
+\subsection{Idea of the file}
+
+The previous chapters built every part of learning: the network computes
+outputs and gradients (Section~\ref{sec:network}), the loss measures the
+error (Section~\ref{sec:losses}), the optimizer changes the weights
+(Section~\ref{sec:optimizers}), \code{iterate_minibatches} cuts the data into
+batches (Section~\ref{sec:minibatches}) and the metrics report the result
+(Section~\ref{sec:metrics}). This file combines them in three functions:\par
+% Ragged right: the long signatures cannot be hyphenated.
+\begingroup
+\raggedright
+\begin{itemize}
+  \item \texttt{predict(network, X, batch\_size=1024)}: the outputs of the
+        network for every row;
+  \item \texttt{evaluate(network, loss, X, y, metrics=None)}: the loss and
+        the metrics on a data set, without training;
+  \item \texttt{fit(network, loss, optimizer, X, y, epochs=..., batch\_size=32,
+        random\_generator=..., validation\_data=None, metrics=None,
+        verbose=False)}: training, returning the history of every epoch.
+\end{itemize}
+\endgroup
+They are plain functions, not methods of a new class: they only call
+objects that already exist, and a class would add nothing but a place to
+store them. The estimator facade (\code{MLPClassifier}) will store them and
+call \code{fit}.
+
+\subsection{Prediction}
+\label{sec:predict}
+
+\code{predict} runs \texttt{network.forward(X\_b, training=False)} for
+consecutive slices $X_b$ of at most $B$ rows and concatenates the outputs.
+
+\paragraph{The batch size does not change the result.} Every layer maps a
+batch row by row: a dense layer computes $XW + b$, whose row $n$ depends
+only on row $n$ of $X$, and every activation acts on each row separately
+(softmax normalizes within a row). Hence
+\[
+  f\!\begin{pmatrix} X_1 \\ X_2 \end{pmatrix}
+  = \begin{pmatrix} f(X_1) \\ f(X_2) \end{pmatrix},
+\]
+and cutting the input into batches only bounds the memory of one forward
+pass: the cache of a layer holds $B$ rows instead of $N$. A test checks the
+equality for seven batch sizes, including $1$, $N - 1$, $N + 1$ and more
+than $N$. This holds only in inference mode: a layer such as batch
+normalization would compute statistics of the batch in training mode.
+
+\paragraph{Inference mode and order.} \code{predict} always passes
+\code{training=False}, so a dropout layer (Section~\ref{sec:training-later})
+will be switched off, and it never shuffles, so output row $n$ belongs to
+input row $n$.
+
+\subsection{Evaluation}
+\label{sec:evaluate}
+
+\code{evaluate} computes all outputs with \code{predict}, then the loss once
+and every metric once on them:
+\[
+  \texttt{evaluate} = \bigl\{\, \text{loss}: L(y, f(X)),\ \
+     \text{name}: m(y, f(X)) \text{ for every metric } m \,\bigr\}.
+\]
+Because the loss is a mean over samples (Section~\ref{sec:loss-conventions}),
+this is the same as the mean of the batch losses weighted by batch size,
+$\sum_b (n_b / N) L_b$ (Section~\ref{sec:minibatches}); a test computes both.
+Metrics need not be means: ROC-AUC compares every positive sample with every
+negative one and cannot be computed batch by batch. Keeping all outputs,
+an $N \times K$ array, is cheap compared to the data itself.
+
+The metrics receive the raw outputs, so a classification metric gets the
+probabilities and takes their argmax itself (Section~\ref{sec:metrics-input}).
+Nothing changes in the network: there is no backward pass, so the
+parameters and their gradients are untouched.
+
+\subsection{Training}
+\label{sec:fit}
+
+\paragraph{One step.} For every batch $(X_b, y_b)$:
+\begin{verbatim}
+outputs = network.forward(X_b, training=True)
+batch_loss = loss.value(y_b, outputs)
+network.backward(loss.gradient(y_b, outputs))
+optimizer.step()
+\end{verbatim}
+The loss value and its gradient are taken at the same outputs, i.e.\ at
+the weights $\theta_t$ before the step. The step then gives
+$\theta_{t+1} = \theta_t - \eta \nabla L_b(\theta_t)$ (Section~\ref{sec:sgd})
+and clears every gradient, so no gradient is used twice.
+
+\paragraph{One epoch.} \code{iterate_minibatches} draws a new permutation of
+the rows for every epoch and returns $J = \lceil N/B \rceil$ batches, so an
+epoch makes $J$ steps. A test compares \code{fit} with the loop written out by
+hand (one permutation of the same generator, consecutive slices, the same
+updates) and requires the weights to be equal bit for bit.
+
+\paragraph{The loss of an epoch.} The reported training loss is
+\[
+  L_{\text{epoch}} = \frac{1}{N}\sum_{b=1}^{J} n_b\, L_b(\theta_{t_b}),
+\]
+the batch losses weighted by their sizes $n_b$, accumulated as a running sum.
+The weights matter when the last batch is smaller: with $N = 5$ and $B = 4$
+the plain mean $\frac12 (L_1 + L_2)$ would count the single sample of the
+second batch as much as the four of the first.
+
+Each $L_b$ is measured at the weights $\theta_{t_b}$ \emph{before} its own
+step, and these change during the epoch. $L_{\text{epoch}}$ is therefore
+not the loss of any one set of weights. Early in training, when the loss
+falls quickly, it is larger than the loss of the final weights. To measure
+the weights after the epoch, \code{fit} calls \code{evaluate} on the
+validation data.
+
+\paragraph{Validation and history.} With \texttt{validation\_data=(X\_val, y\_val)},
+\code{fit} calls \code{evaluate} after every epoch. The history is a
+dictionary of lists with one value per epoch:
+\[
+  \texttt{loss},\quad \texttt{val\_loss},\quad \texttt{val\_}\langle
+  \text{name}\rangle \text{ for every metric}.
+\]
+Metrics are computed on the validation data only: on the training data they
+would cost a second pass over all of it in every epoch, and the training
+loss is already available. Metrics without validation data would be
+silently ignored, so this raises \code{ValueError}.
+
+The validation set shows \emph{overfitting}: while the network memorizes
+the training data, \texttt{loss} keeps falling and \texttt{val\_loss} stops
+falling or rises. Stopping at the best \texttt{val\_loss} (early stopping)
+will be a callback (Section~\ref{sec:training-later}).
+
+\paragraph{Reproducibility.} All randomness of the loop is the order of the
+batches, drawn from the explicit \code{random_generator}. With the same
+initial weights and the same seed, two runs give the same weights; a
+different seed gives different ones. The generator is required, since
+training without shuffling is rarely intended (for data sorted by class,
+every batch would contain a single class).
+
+\subsection{Divergence}
+\label{sec:divergence}
+
+If the learning rate is too large, the iteration does not converge
+(Section~\ref{sec:step-size}): on a quadratic with $\eta > 2/\lambda_{\max}$
+the error is multiplied by $|1 - \eta\lambda_{\max}| > 1$ in every step and grows
+geometrically. In float64 it overflows to $\pm\infty$ after enough
+steps, and then $\infty - \infty$ or $0 \cdot \infty$ gives NaN. From then on
+every weight is NaN, and without a check training would continue to the
+last epoch and return a useless network.
+
+\paragraph{Checked in every batch.} \code{fit} checks the loss of every batch
+and raises \code{RuntimeError} as soon as it is not finite, before the step
+for that batch. The message names the epoch, the value (\texttt{nan} or
+\texttt{inf}), suggests a smaller learning rate, and lists the losses of the
+earlier epochs, where the growth is usually visible. A test makes the loss
+of exactly the sixth batch non-finite and checks that exactly five steps
+were taken.
+
+\paragraph{Floating-point warnings.} On the way to $\infty$, NumPy warns
+about overflow (\texttt{overflow encountered in multiply}); in the test
+suite, which turns warnings into errors, that warning would be raised first,
+in some layer, with no hint at the cause. The step of the loop therefore runs
+under \texttt{np.errstate(over="ignore", invalid="ignore")}, and the finite
+check reports the divergence as one clear error. The suppression is limited
+to these lines: \code{predict} and \code{evaluate} still warn.
+
+The check can miss a divergence in one case: a loss that clips its input,
+like the cross-entropy, stays finite even for absurd weights (at most
+$-\ln 10^{-12} \approx 27.6$ per sample). Its growth is then visible in the
+history, not as an error.
+
+\subsection{Design decisions}
+\label{sec:training-design}
+
+\paragraph{Validation before the first step.} An invalid argument should not
+appear after minutes of training. \code{fit} therefore checks
+\code{epochs}, the generator, \code{verbose}, the lengths of $X$ and $y$, the
+validation data (a pair of equal length, checked now and not by the loss
+after the first epoch) and the metrics before the loop. \code{batch_size} is
+checked by the first call of \code{iterate_minibatches}, which raises before
+it draws a permutation and before any step; a second check in \code{fit}
+could never fail, as mutation testing showed, and was removed. A failed call
+changes no weight and draws nothing from the generator.
+
+\paragraph{Metrics as a dictionary.} \code{metrics} maps a name to a function
+$f(y, \hat y)$, e.g.\ \texttt{\{"accuracy": accuracy\}}. The name becomes the
+key in the result and in the history, so no name needs to be guessed from a
+function. The dictionary is copied. A list such as \code{[accuracy]}, a
+non-string name, a value that is not callable (often the result
+\texttt{accuracy(y, p)} instead of the function) and the reserved name
+\texttt{loss} raise an error.
+
+\paragraph{Progress.} With \code{verbose=True} every epoch prints one line,
+\begin{verbatim}
+epoch  3/10  loss 0.2841  val_loss 0.3012  val_accuracy 0.9123
+\end{verbatim}
+with the epoch number padded to the width of the number of epochs, so the
+columns stay aligned.
+
+\paragraph{No modification.} The data are only indexed, which copies; no
+argument is modified. The network and the optimizer change, which is the
+purpose of \code{fit}.
+
+\subsection{What comes later}
+\label{sec:training-later}
+
+The loop is deliberately minimal. Callbacks (early stopping, learning rate
+schedules, gradient clipping, checkpoints) will hook into the end of an
+epoch and of a step; dropout will use the \code{training} flag that the loop
+already passes; and further optimizers only replace \code{SGD}, since
+\code{fit} uses nothing but \code{optimizer.step()}.
+
+\subsection{Tests}
+\label{sec:training-tests}
+
+The tests are in \code{tests/test_training.py}. A spy layer that returns its
+input records the \code{training} flag and the size of every batch; a loss
+that becomes non-finite at a chosen call tests the divergence check.
+
+% Ragged right: long test names break after "_" without stretching the lines.
+\begingroup
+\raggedright
+\begin{enumerate}
+  \item \emph{predict:} equal to one forward pass for seven batch sizes,
+        order of the rows, inference mode in consecutive batches, a new
+        array, no rows and invalid batch sizes rejected:
+        \code{test_predict_equals_one_forward_pass_for_every_batch_size}.
+  \item \emph{evaluate:} the loss of all outputs and the weighted mean of
+        batch losses, metrics in order on the raw outputs, nothing changed
+        in the network:
+        \code{test_evaluate_changes_nothing_in_the_network}.
+  \item \emph{fit against the reference loop:} equal weights bit for bit and
+        equal losses for five batch sizes, the weighting $(4L_1 + L_2)/5$,
+        one step per batch, training and inference mode:
+        \code{test_fit_matches_the_hand_written_loop},
+        \code{test_epoch_loss_weights_the_last_smaller_batch_by_its_size}.
+  \item \emph{History and learning:} keys and lengths, validation values of
+        the final weights, equal weights for equal seeds, three blobs above
+        95\,\% accuracy, a falling regression loss.
+  \item \emph{Divergence:} a clear error without warnings for a too large
+        learning rate, no step after a NaN, $+\infty$ or $-\infty$ batch
+        loss:
+        \code{test_divergence_is_detected_in_the_batch_where_it_happens}.
+  \item \emph{verbose:} one line per epoch, silence by default, aligned
+        epoch numbers.
+  \item \emph{Validation:} 20 invalid arguments, each raising before any
+        weight changes; a failed call draws nothing from the generator;
+        invalid metrics:
+        \code{test_invalid_arguments_raise_before_the_first_step}.
+  \item \emph{No modification:} read-only data through \code{fit},
+        \code{evaluate} and \code{predict}.
+\end{enumerate}
+\endgroup
+
+\paragraph{Mutation testing.} 43 bugs were injected into \code{training.py}:
+\code{training=True} in \code{predict}, a lost or overlapping last batch, the
+plain mean of batch losses, a missing backward pass or step, the loss taken
+after the step, the divergence check per epoch, for NaN only, or missing,
+no \code{errstate}, no shuffling, \code{drop_last}, one epoch too few,
+validation on the training data or without metrics, metrics not copied,
+every missing check, and errors in the progress line. 42 make a test fail;
+the remaining one, the early check of \code{batch_size}, was equivalent and
+the check was removed.
