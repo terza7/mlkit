@@ -13,8 +13,9 @@ network.backward(loss.gradient(Y_batch, output))
 optimizer.step()
 \end{verbatim}
 The file \code{src/mlkit/optimizers.py} contains the base class
-\code{Optimizer} and the simplest optimizer, \code{SGD}. Later optimizers
-(momentum, Adam, \dots) differ only in the update rule, so the base class
+\code{Optimizer} and \code{SGD}, plain or with (Nesterov) momentum
+(Section~\ref{sec:momentum}). Later optimizers (Adam, \dots) differ only in
+the update rule, so the base class
 follows the same template-method pattern as \code{Activation}
 (Section~\ref{sec:activations}) and \code{Loss}: the public \code{step}
 does every check, the subclass hook \code{_update(parameter)} contains only
@@ -90,8 +91,8 @@ and only if
 and the slowest one is the direction of the smallest eigenvalue, with the
 factor $1 - \eta\lambda_{\min}$. The ratio $\lambda_{\max}/\lambda_{\min}$
 (the \emph{condition number}) therefore decides how many steps plain gradient
-descent needs. This is the motivation for momentum and Adam in later
-chapters.
+descent needs. This is the motivation for momentum
+(Section~\ref{sec:momentum}) and for adaptive optimizers.
 
 \paragraph{Linear regression.} For a dense layer with the MSE loss and one
 output, write $\tilde X = [X, \mathbf 1]$ and $\tilde w = (W; b)$. Then
@@ -105,6 +106,113 @@ is exactly quadratic with the Hessian
 and its minimum is the least-squares solution. The tests compute
 $\lambda_{\max}$ of this matrix and check both sides of the limit:
 $\eta = 1.9/\lambda_{\max}$ converges, $\eta = 2.1/\lambda_{\max}$ diverges.
+
+\subsection{Momentum}
+\label{sec:momentum}
+
+\paragraph{The rule.} \code{SGD(parameters, learning_rate, momentum=mu)}
+keeps a \emph{velocity} $v$ per parameter, zero at the start, and updates
+\begin{equation}
+  \label{eq:momentum}
+  v \gets \mu v + g,
+  \qquad
+  \theta \gets \theta - \eta\,v,
+  \qquad 0 \le \mu < 1 .
+\end{equation}
+With $\mu = 0$ this is rule~\eqref{eq:sgd}. Unrolled,
+\[
+  v_t = g_t + \mu g_{t-1} + \mu^2 g_{t-2} + \dots + \mu^{t-1} g_1 ,
+\]
+an exponentially weighted sum of the past gradients. Two cases show what it
+does:
+\begin{itemize}
+  \item a \emph{constant} gradient $g$ gives $v_t = g\,(1-\mu^t)/(1-\mu) \to
+        g/(1-\mu)$: in a direction where the gradients agree, the step grows
+        up to $1/(1-\mu)$ times the plain step (10 times for $\mu = 0.9$);
+  \item an \emph{alternating} gradient $g, -g, g, \dots$ gives
+        $|v_t| \to |g|/(1+\mu)$: in a direction where the gradient flips sign
+        (the walls of a narrow valley), the step shrinks.
+\end{itemize}
+Progress along a shallow valley is accelerated, oscillation across a steep
+one is damped; this is exactly the ill-conditioned case of
+Section~\ref{sec:step-size}. The value $\mu = 1$ is excluded: the velocity
+would then be the plain sum of all gradients and would never forget any of
+them ($1/(1-\mu) = \infty$).
+
+\paragraph{Convention.} Equation~\eqref{eq:momentum} keeps the learning rate
+outside the velocity, as PyTorch does. Another common form,
+$u \gets \mu u - \eta g$, $\theta \gets \theta + u$, is the same for a constant
+$\eta$ ($u = -\eta v$), but there a changed learning rate affects only the new
+gradients and reaches the step slowly; here it acts on the next step at once,
+which is what a learning-rate schedule expects.
+
+\paragraph{Nesterov momentum.} With \code{nesterov=True} the velocity is
+updated as before, but the step uses it once more:
+\begin{equation}
+  \label{eq:nesterov}
+  v \gets \mu v + g,
+  \qquad
+  \theta \gets \theta - \eta\,(g + \mu v).
+\end{equation}
+This is Nesterov's accelerated gradient in the form of Sutskever et al.\ (and
+PyTorch). The textbook form computes the gradient at the \emph{look-ahead}
+point: $u_t = \mu u_{t-1} - \eta\nabla L(\theta_{t-1} + \mu u_{t-1})$,
+$\theta_t = \theta_{t-1} + u_t$. Its look-ahead point
+$\varphi_t = \theta_t + \mu u_t$ evolves as
+\[
+  \varphi_t = \varphi_{t-1} + \mu^2 u_{t-1} - (1+\mu)\,\eta\,\nabla L(\varphi_{t-1}),
+\]
+and \eqref{eq:nesterov} with $u = -\eta v$ gives exactly the same recursion
+for $\theta$:
+$\theta_t = \theta_{t-1} - \eta g - \eta\mu(\mu v_{t-1} + g)$. So the
+parameters of the Nesterov form \emph{are} the look-ahead point, and the
+gradient is taken there without any extra evaluation. Correcting the step
+with the gradient at the point where momentum is about to carry the
+parameters makes Nesterov momentum react earlier to a change of slope; it is
+usually a little more stable.
+
+\paragraph{Stability on the quadratic.} Take again
+$L(\theta) = \frac12 a\theta^2$ and write $h = \eta a$. The pair
+$(\theta_t, v_t)$ evolves linearly; eliminating $v$ gives a recursion
+$\theta_{t+1} + b\,\theta_t + c\,\theta_{t-1} = 0$ with the characteristic
+polynomial $\lambda^2 + b\lambda + c$:
+\[
+  \text{classical: } \lambda^2 - (1 + \mu - h)\lambda + \mu ,
+  \qquad
+  \text{Nesterov: } \lambda^2 - (1+\mu)(1-h)\lambda + \mu(1-h) .
+\]
+Both roots lie inside the unit circle if and only if $|c| < 1$ and
+$|b| < 1 + c$. This gives the limits
+\[
+  \text{classical: } 0 < \eta a < 2(1+\mu),
+  \qquad
+  \text{Nesterov: } 0 < \eta a < \frac{2(1+\mu)}{1+2\mu} .
+\]
+For $\mu = 0$ both reduce to $\eta a < 2$ of Section~\ref{sec:step-size}.
+Classical momentum tolerates larger learning rates (up to $3.8/a$ for
+$\mu = 0.9$), Nesterov only slightly larger ones ($1.36/a$): its extra term
+$\eta\mu v$ is itself a step. In many dimensions the limit holds for every
+eigenvalue of the Hessian, i.e.\ with $a = \lambda_{\max}$.
+
+\paragraph{Why it is faster.} Let the eigenvalues of $H$ lie in
+$[\lambda_{\min}, \lambda_{\max}]$ with the condition number
+$\kappa = \lambda_{\max}/\lambda_{\min}$. Plain gradient descent shrinks the
+slowest component by at best $(\kappa-1)/(\kappa+1) \approx 1 - 2/\kappa$ per
+step. Classical momentum with
+\[
+  \eta = \frac{4}{(\sqrt{\lambda_{\max}} + \sqrt{\lambda_{\min}})^2},
+  \qquad
+  \mu = \Bigl(\frac{\sqrt\kappa - 1}{\sqrt\kappa + 1}\Bigr)^2
+\]
+(Polyak's heavy ball) makes both roots complex for every eigenvalue, with
+modulus $\sqrt\mu = (\sqrt\kappa-1)/(\sqrt\kappa+1) \approx 1 - 2/\sqrt\kappa$.
+The number of steps thus grows like $\sqrt\kappa$ instead of $\kappa$. For
+$L = \frac12(\theta_1^2 + 100\,\theta_2^2)$, $\kappa = 100$, the tests count
+the steps until both coordinates are below $10^{-6}$: 1375 for plain gradient
+descent with $\eta = 1/100$, 95 for the heavy ball, and 210 for Nesterov with
+$\mu = 0.8$ and $\eta = 1/100$. In a neural network the loss is not
+quadratic and the gradients are noisy, so these numbers are only a guide;
+$\mu = 0.9$ is the usual starting value.
 
 \subsection{Design decisions}
 \label{sec:optimizer-design}
@@ -147,6 +255,32 @@ parameters updated so far have no gradient left, so a retry cannot update
 them twice. A separate \code{zero_grad()}, as in some libraries, is not
 needed: layers overwrite \code{grad} in \code{backward}, and the optimizer
 clears it.
+
+\paragraph{Momentum and Nesterov} are validated like the learning rate.
+\code{momentum} is a property checked on every assignment
+(\code{finite_float}, then $0 \le \mu < 1$), so a momentum schedule can
+change it between steps. \code{nesterov} must be a \code{bool} (a NumPy bool
+is accepted and stored as a Python \code{bool}), otherwise \code{TypeError};
+it is read-only. \texttt{nesterov=True} with momentum $0$ raises
+\code{ValueError} in the constructor: it would be plain SGD, almost
+certainly by mistake. Setting the momentum to $0$ \emph{later} is allowed,
+also with Nesterov: those steps are plain SGD, the velocities are kept and
+continue (decayed by the new $\mu$) once the momentum is positive again.
+\code{repr} shows the momentum only when it is not $0$ and
+\texttt{nesterov=True} only when it is set, so the plain case looks as
+before.
+
+\paragraph{Velocities: lazy, per parameter, stored last.} The velocities
+live in a dictionary keyed by the \code{Parameter} object (identity hash),
+so two parameters with equal values never share one, and two optimizers on
+the same parameters keep separate velocities. They are created lazily: the
+first step uses $v = g$ directly ($\mu\cdot 0 + g$) without allocating a
+zero array, and an optimizer without momentum stores no extra arrays at all,
+because it never reaches that code. A velocity is stored only after the
+parameter value has been assigned, so an update that raises (e.g.\ an
+overflow under \code{np.errstate(over="raise")}) leaves the value and the
+velocity unchanged. The velocity is never updated in place
+(\texttt{v *= mu}): after the first step it is the gradient array itself.
 
 \paragraph{No in-place updates.} \code{_update} assigns a new array,
 \texttt{parameter.value = parameter.value - lr * parameter.grad}.
@@ -192,6 +326,24 @@ The tests are in \code{tests/test_optimizers.py}.
         class, every parameter passed once in order, no call when a gradient
         is missing, no reusable gradient after a failing update:
         \code{test_an_update_that_raises_leaves_no_applied_gradient_behind}.
+  \item \emph{Momentum:} defaults; valid and invalid momenta at construction
+        and on assignment; \code{nesterov} must be a bool and needs
+        momentum $> 0$; the order of the checks; \code{repr}; the hand
+        examples $-1, -2.5, -4.25$ (classical) and $-1.5, -3.25, -5.125$
+        (Nesterov) for $\eta = 1$, $\mu = 0.5$, $g = 1$; agreement with an
+        independent zero-initialized reference implementation; $\mu = 0$
+        equal to plain SGD bit for bit and without stored velocities; one
+        velocity per parameter and per optimizer; the limits $1/(1-\mu)$
+        and $1/(1+\mu)$; changed learning rate and momentum, also to $0$ and
+        back; no in-place changes; an overflowing update that keeps the old
+        velocity; both stability limits at $0.95$ and $1.05$ times the
+        limit; the speed-up on the ill-conditioned quadratic; a network
+        trained with Nesterov momentum equal to the manual update; XOR
+        learned faster:
+        \code{test_matches_a_reference_implementation},
+        \code{test_a_failed_update_leaves_the_velocity_unchanged},
+        \code{test_quadratic_stability_limit},
+        \code{test_momentum_is_much_faster_on_an_ill_conditioned_quadratic}.
 \end{enumerate}
 \endgroup
 
@@ -205,3 +357,14 @@ The first version of the code cleared the gradients only after the whole
 loop; the mutation that moved the clearing into the loop was not caught,
 which showed that the in-loop version is the safer one (see the design
 decisions). The code was changed and a test was added for it.
+
+For momentum, 30 further bugs were injected: the \code{nesterov} check
+missing, raising the wrong error, rejecting NumPy bools, storing the raw
+value or the result of the check; \texttt{nesterov=True} with momentum $0$
+allowed; momentum $1$ or negative accepted, stored before the check or not
+as a float; the momentum ignored, or $\mu = 0$ routed through the velocity
+code; the velocity forgotten, not stored, stored before the assignment,
+stored under a shared key, or computed as $v + \mu g$, $v + g$ or
+$\mu v + \eta g$; the Nesterov step ignored, always applied, without $g$ or
+with the old velocity; the step taken along $g$; velocities stored or reset
+by plain steps; three wrong \code{repr}s. Every one makes a test fail.
