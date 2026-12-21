@@ -13,9 +13,10 @@ network.backward(loss.gradient(Y_batch, output))
 optimizer.step()
 \end{verbatim}
 The file \code{src/mlkit/optimizers.py} contains the base class
-\code{Optimizer} and \code{SGD}, plain or with (Nesterov) momentum
-(Section~\ref{sec:momentum}). Later optimizers (Adam, \dots) differ only in
-the update rule, so the base class
+\code{Optimizer}, \code{SGD}, plain or with (Nesterov) momentum
+(Section~\ref{sec:momentum}), and the adaptive optimizers \code{RMSProp} and
+\code{Adam} (Section~\ref{sec:adaptive}). They differ only in the update
+rule, so the base class
 follows the same template-method pattern as \code{Activation}
 (Section~\ref{sec:activations}) and \code{Loss}: the public \code{step}
 does every check, the subclass hook \code{_update(parameter)} contains only
@@ -92,7 +93,8 @@ and the slowest one is the direction of the smallest eigenvalue, with the
 factor $1 - \eta\lambda_{\min}$. The ratio $\lambda_{\max}/\lambda_{\min}$
 (the \emph{condition number}) therefore decides how many steps plain gradient
 descent needs. This is the motivation for momentum
-(Section~\ref{sec:momentum}) and for adaptive optimizers.
+(Section~\ref{sec:momentum}) and for adaptive optimizers
+(Section~\ref{sec:adaptive}).
 
 \paragraph{Linear regression.} For a dense layer with the MSE loss and one
 output, write $\tilde X = [X, \mathbf 1]$ and $\tilde w = (W; b)$. Then
@@ -110,7 +112,7 @@ $\eta = 1.9/\lambda_{\max}$ converges, $\eta = 2.1/\lambda_{\max}$ diverges.
 \subsection{Momentum}
 \label{sec:momentum}
 
-\paragraph{The rule.} \code{SGD(parameters, learning_rate, momentum=mu)}
+\paragraph{The rule.} \texttt{SGD(parameters, learning\_rate, momentum=mu)}
 keeps a \emph{velocity} $v$ per parameter, zero at the start, and updates
 \begin{equation}
   \label{eq:momentum}
@@ -214,6 +216,94 @@ $\mu = 0.8$ and $\eta = 1/100$. In a neural network the loss is not
 quadratic and the gradients are noisy, so these numbers are only a guide;
 $\mu = 0.9$ is the usual starting value.
 
+\subsection{Adaptive optimizers}
+\label{sec:adaptive}
+
+\paragraph{Idea.} SGD, with or without momentum, uses one learning rate for
+every element of every parameter. The step limit $\eta < 2/\lambda_{\max}$
+is then set by the steepest direction, and the flat directions crawl.
+Adaptive optimizers give every element its own step size: they divide the
+step by a running estimate of the size of that element's gradient. Below,
+$g^2$, $\sqrt{\cdot}$ and the division act element by element.
+
+\paragraph{RMSProp.} \texttt{RMSProp(parameters, learning\_rate, rho, epsilon)}
+keeps a running average $s$ of the squared gradient, zero at the start:
+\begin{equation}
+  \label{eq:rmsprop}
+  s \gets \rho\,s + (1-\rho)\,g^2,
+  \qquad
+  \theta \gets \theta - \eta\,\frac{g}{\sqrt{s} + \varepsilon} .
+\end{equation}
+$\sqrt s$ is the root mean square of the recent gradients, so every element
+moves by about $\eta$ per step, whatever the scale of its gradient. The
+weights of the average, $(1-\rho)\rho^k$ for the gradient $k$ steps back,
+decay with the time constant $1/(1-\rho)$: about 100 steps for the default
+$\rho = 0.99$. Unlike AdaGrad, which sums all squared gradients, RMSProp
+forgets old gradients, so the step does not shrink forever.
+
+The average starts at zero, so in the first step $s = (1-\rho)g^2$ and the
+step is $\eta\,g/(\sqrt{1-\rho}\,|g|) = \eta/\sqrt{1-\rho}$ in size: ten times
+$\eta$ for $\rho = 0.99$. PyTorch behaves the same; Adam removes this effect.
+
+\paragraph{Adam.} Adam combines a momentum-like average $m$ of the
+gradient with the RMSProp average $s$, both zero at the start, and counts
+the steps $t$; the constructor is
+\texttt{Adam(parameters, learning\_rate, beta1, beta2, epsilon)}:
+\begin{equation}
+  \label{eq:adam}
+  \begin{aligned}
+    m &\gets \beta_1 m + (1-\beta_1)\,g, &
+    \hat m &= \frac{m}{1-\beta_1^t}, \\
+    s &\gets \beta_2 s + (1-\beta_2)\,g^2, &
+    \hat s &= \frac{s}{1-\beta_2^t}, \\
+    \theta &\gets \theta - \eta\,\frac{\hat m}{\sqrt{\hat s} + \varepsilon} .
+  \end{aligned}
+\end{equation}
+The defaults are $\eta = 0.001$, $\beta_1 = 0.9$, $\beta_2 = 0.999$,
+$\varepsilon = 10^{-8}$, as in the original paper and in PyTorch.
+
+\paragraph{Bias correction.} Unrolled, $m_t = (1-\beta_1)\sum_{i=1}^t
+\beta_1^{t-i} g_i$. The weights add up to
+\[
+  (1-\beta_1)\sum_{i=1}^t \beta_1^{t-i} = 1 - \beta_1^t ,
+\]
+not to $1$: the missing weight $\beta_1^t$ belongs to the zero the average
+started with. So $m_t$ is a weighted mean of the gradients times
+$1-\beta_1^t$, too small in the first steps ($m_1 = 0.1\,g$ for
+$\beta_1 = 0.9$), and dividing by $1-\beta_1^t$ turns it into a proper
+weighted mean. The same holds for $s$ with $\beta_2$, where the effect lasts
+much longer ($1 - 0.999^t$ reaches $0.5$ only after 693 steps). For a
+constant gradient the correction is exact: $\hat m = g$, $\hat s = g^2$ in
+every step, so every step is $\eta\,g/(|g| + \varepsilon) \approx \eta$ in
+size. In particular the first step is $\eta$ in every element, for every
+gradient.
+
+\paragraph{Size of the step.} If $\beta_1 = \beta_2$, $\hat m$ and $\hat s$
+are means with the same weights, and Jensen's inequality,
+$\hat m^2 \le \hat s$, bounds every element's step by $\eta$. With the
+defaults this is not a strict bound, but the step stays of the order of
+$\eta$: the learning rate of Adam is a step size in parameter units,
+not a factor on the gradient. This is why one learning rate (such as
+$10^{-3}$) works for many problems.
+
+\paragraph{Scale invariance and its limit.} Multiplying all gradients by
+$c > 0$ multiplies $m$ by $c$ and $\sqrt s$ by $c$, so the steps do not
+change (up to $\varepsilon$). On the quadratic
+$L = \frac12\sum_i a_i\theta_i^2$ every coordinate therefore moves as if
+its curvature were $1$: the tests need 212 Adam steps (229 RMSProp steps)
+to bring both coordinates below $10^{-6}$, the same number for
+$a = (1, 1)$, $(1, 100)$ and $(1, 10^4)$, while plain SGD for $(1, 10^4)$
+does not get there in 20\,000 steps. The invariance holds per element, i.e.\
+along the coordinate axes. If the ill-conditioned directions are not
+aligned with the axes (a rotated valley), a per-element scale cannot
+remove the condition number, and adaptive methods help less.
+
+\paragraph{Epsilon.} $\varepsilon$ keeps the step finite where the
+gradient has been zero (there $m = s = 0$, so the step is $0$, not NaN).
+Like PyTorch, both optimizers add it \emph{outside} the square root; some
+libraries put it inside or add it to the uncorrected $\sqrt{s}$, which gives
+slightly different numbers for tiny gradients.
+
 \subsection{Design decisions}
 \label{sec:optimizer-design}
 
@@ -282,6 +372,28 @@ overflow under \code{np.errstate(over="raise")}) leaves the value and the
 velocity unchanged. The velocity is never updated in place
 (\texttt{v *= mu}): after the first step it is the gradient array itself.
 
+\paragraph{Hyperparameters of the adaptive optimizers.} Two small
+module functions do the checks for every optimizer, so the messages are the
+same everywhere: \code{_positive_float} (finite and $> 0$: learning rate,
+$\varepsilon$) and \code{_decay_rate} (in $[0, 1)$: momentum, $\rho$,
+$\beta_1$, $\beta_2$). They are checked in the order of the arguments,
+after the parameters. Only the learning rate can be changed later, for a
+learning-rate schedule; $\rho$, $\beta_1$, $\beta_2$ and $\varepsilon$ are
+read-only. Changing $\beta_1$ or $\beta_2$ during training would break the
+bias correction, which assumes the same $\beta$ in all $t$ steps.
+
+\paragraph{State of the adaptive optimizers.} RMSProp keeps $s$ per
+parameter, Adam the tuple $(m, s, t)$, in dictionaries keyed by the
+\code{Parameter}, created lazily as for momentum (the first step uses
+$(1-\rho)g^2$, $(1-\beta_1)g$ and $(1-\beta_2)g^2$ without zero arrays).
+Adam counts the steps per parameter, as PyTorch does, and stores the three
+values as one tuple only after the parameter value has been assigned:
+if the assignment raises, the whole state of that parameter is unchanged,
+including $t$. A single step count for the whole optimizer would be the
+same here, because \code{step} updates every parameter, but it would have
+to be incremented outside \code{_update} and would count a step that
+failed half-way.
+
 \paragraph{No in-place updates.} \code{_update} assigns a new array,
 \texttt{parameter.value = parameter.value - lr * parameter.grad}.
 The stored arrays are read-only, so \code{-=} raises
@@ -344,6 +456,30 @@ The tests are in \code{tests/test_optimizers.py}.
         \code{test_a_failed_update_leaves_the_velocity_unchanged},
         \code{test_quadratic_stability_limit},
         \code{test_momentum_is_much_faster_on_an_ill_conditioned_quadratic}.
+  \item \emph{RMSProp and Adam, construction:} defaults; every
+        hyperparameter stored as a Python float; eight invalid values for
+        each of the seven hyperparameters, with the argument named in the
+        message; an invalid learning-rate assignment keeping the old value;
+        read-only $\rho$, $\beta_1$, $\beta_2$, $\varepsilon$; the order of
+        the checks; \code{repr}:
+        \code{test_invalid_hyperparameters_are_rejected_and_named},
+        \code{test_hyperparameters_are_checked_in_the_order_of_the_arguments}.
+  \item \emph{RMSProp and Adam, update rules:} hand examples; the first
+        step ($\eta/\sqrt{1-\rho}$ and exactly $\eta$ per element);
+        independent reference implementations (Adam with one global step
+        count as in the paper), with a learning-rate change half-way and
+        three pairs of $\beta$ including $\beta_1 = 0$; invariance to
+        gradients scaled by $10^{-3}$ and $10^4$; zero gradients and
+        $\varepsilon$ outside the root; state per parameter and per
+        optimizer, created lazily, $t$ per parameter; an overflowing
+        assignment that keeps value and state; no in-place changes; the
+        same number of steps for condition numbers $1$, $100$ and $10^4$; a
+        network equal to a manual computation; XOR learned better than with
+        SGD:
+        \code{test_adam_matches_a_reference_implementation},
+        \code{test_scaling_the_gradients_does_not_change_the_steps},
+        \code{test_convergence_does_not_depend_on_the_condition_number},
+        \code{test_a_failed_update_leaves_value_and_state_unchanged}.
 \end{enumerate}
 \endgroup
 
@@ -368,3 +504,15 @@ stored under a shared key, or computed as $v + \mu g$, $v + g$ or
 $\mu v + \eta g$; the Nesterov step ignored, always applied, without $g$ or
 with the old velocity; the step taken along $g$; velocities stored or reset
 by plain steps; three wrong \code{repr}s. Every one makes a test fail.
+
+For RMSProp and Adam, 43 bugs were injected into the checks (zero or $1$
+accepted, a check missing, two checks swapped, a wrong name in the
+message, a writable $\rho$) and into the updates: the average forgotten or
+not stored, stored before the assignment, $(1-\rho)$ or $(1-\beta_1)$
+missing, $|g|$ instead of $g^2$, the decay applied to the new term, no
+square root, $\varepsilon$ missing, inside the root or scaled, the bias
+correction missing for $m$, for $s$ or both, $\beta_2$ used to correct $m$,
+the step count starting at $2$ or never increasing, the step taken along
+$g$ instead of $\hat m$, wrong \code{repr}s. 42 make a test fail; the
+remaining one changed nothing (a conversion of a value that is already a
+float), so it was a mistake in the mutation, not a gap in the tests.

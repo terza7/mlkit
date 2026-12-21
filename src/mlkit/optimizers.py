@@ -12,6 +12,9 @@ Every gradient is used exactly once: `Optimizer.step` sets ``grad`` back to
 None after the update, so a second ``step()`` without a new ``backward()``
 raises RuntimeError instead of silently applying the same gradient twice.
 
+Optimizers: `SGD` (optionally with momentum or Nesterov momentum),
+`RMSProp` and `Adam`.
+
 Adding an optimizer: subclass `Optimizer` and implement `_update`. The
 public `step` does the checks, so subclasses contain only the update rule.
 
@@ -21,6 +24,36 @@ import numpy as np
 
 from mlkit._validation import finite_float
 from mlkit.parameter import Parameter
+
+
+def _positive_float(value, name):
+    """Return `value` as a Python float, or raise if it is not finite and > 0.
+
+    Raises:
+        TypeError: If `value` is not a real number (see `finite_float`).
+        ValueError: If `value` is not finite or not positive.
+    """
+    value = finite_float(value, name)
+    if value <= 0:
+        raise ValueError(f"{name} must be positive, got {value}")
+    return value
+
+
+def _decay_rate(value, name):
+    """Return `value` as a Python float, or raise if it is not in [0, 1).
+
+    Used for momentum and for the decay rates of moving averages (rho, beta1,
+    beta2): with 1 the average never forgets anything, a value below 0 has
+    no meaning.
+
+    Raises:
+        TypeError: If `value` is not a real number (see `finite_float`).
+        ValueError: If `value` is not finite or not in [0, 1).
+    """
+    value = finite_float(value, name)
+    if not 0 <= value < 1:
+        raise ValueError(f"{name} must be in [0, 1), got {value}")
+    return value
 
 
 class Optimizer:
@@ -199,10 +232,7 @@ class SGD(Optimizer):
 
     @learning_rate.setter
     def learning_rate(self, value):
-        value = finite_float(value, "learning_rate")
-        if value <= 0:
-            raise ValueError(f"learning_rate must be positive, got {value}")
-        self._learning_rate = value
+        self._learning_rate = _positive_float(value, "learning_rate")
 
     @property
     def momentum(self):
@@ -211,10 +241,7 @@ class SGD(Optimizer):
 
     @momentum.setter
     def momentum(self, value):
-        value = finite_float(value, "momentum")
-        if not 0 <= value < 1:
-            raise ValueError(f"momentum must be in [0, 1), got {value}")
-        self._momentum = value
+        self._momentum = _decay_rate(value, "momentum")
 
     @property
     def nesterov(self):
@@ -247,3 +274,203 @@ class SGD(Optimizer):
         if self.nesterov:
             text += ", nesterov=True"
         return text + f", n_parameters={len(self.parameters)})"
+
+
+class RMSProp(Optimizer):
+    """RMSProp: divide each step by a running root mean square of the gradient.
+
+    Every parameter has a running average s of the squared gradient (element
+    by element, zero at the start):
+
+        s     <- rho * s + (1 - rho) * g**2
+        theta <- theta - learning_rate * g / (sqrt(s) + epsilon)
+
+    sqrt(s) is the typical size of each element's recent gradients, so every
+    element takes a step of about `learning_rate`, whatever the scale of its
+    gradient: steep directions are slowed down, flat ones sped up. With
+    rho close to 1 the average remembers about 1 / (1 - rho) steps
+    (100 for rho = 0.99).
+
+    epsilon (outside the square root, as in PyTorch) keeps the step finite
+    where the gradient has been 0. The first step is large: s = (1 - rho) g**2,
+    so the step is about learning_rate / sqrt(1 - rho) (10x for rho = 0.99),
+    as in PyTorch; Adam corrects this with its bias correction.
+
+    Args:
+        parameters (iterable of Parameter): See `Optimizer`. Checked first.
+        learning_rate (float, optional): Step size eta > 0. Default 0.01.
+        rho (float, optional): Decay rate of the average, in [0, 1).
+            Default 0.99.
+        epsilon (float, optional): Small positive number added to the root
+            mean square. Default 1e-8.
+
+    Attributes:
+        learning_rate (float): Validated on every assignment, so a
+            learning-rate schedule can change it between steps.
+        rho (float): Read-only.
+        epsilon (float): Read-only.
+
+    Raises:
+        TypeError: For invalid `parameters` (see `Optimizer`), or if
+            `learning_rate`, `rho` or `epsilon` is not a real number.
+        ValueError: For invalid `parameters`, if `learning_rate` or
+            `epsilon` is not finite or not positive, or `rho` is not in
+            [0, 1).
+    """
+
+    def __init__(self, parameters, learning_rate=0.01, rho=0.99, epsilon=1e-8):
+        super().__init__(parameters)
+        self.learning_rate = learning_rate   # through the validating setter
+        self._rho = _decay_rate(rho, "rho")
+        self._epsilon = _positive_float(epsilon, "epsilon")
+        # Parameter -> running average s, created lazily in _update.
+        self._averages = {}
+
+    @property
+    def learning_rate(self):
+        """float: Step size eta > 0."""
+        return self._learning_rate
+
+    @learning_rate.setter
+    def learning_rate(self, value):
+        self._learning_rate = _positive_float(value, "learning_rate")
+
+    @property
+    def rho(self):
+        """float: Decay rate of the running average, in [0, 1) (read-only)."""
+        return self._rho
+
+    @property
+    def epsilon(self):
+        """float: Added to the root mean square (read-only)."""
+        return self._epsilon
+
+    def _update(self, parameter):
+        """Apply one RMSProp step to `parameter` (assignment, not in place).
+
+        The average is stored only after the new value has been assigned,
+        so an update that raises leaves both unchanged.
+        """
+        grad = parameter.grad
+        average = self._averages.get(parameter)
+        squared = (1 - self.rho) * grad**2
+        # First step: s = rho * 0 + (1 - rho) g**2, without a zero array.
+        average = squared if average is None else self.rho * average + squared
+        parameter.value = parameter.value - self.learning_rate * grad / (np.sqrt(average) + self.epsilon)
+        self._averages[parameter] = average
+
+    def __repr__(self):
+        return (f"RMSProp(learning_rate={self.learning_rate}, rho={self.rho}, "
+                f"epsilon={self.epsilon}, n_parameters={len(self.parameters)})")
+
+
+class Adam(Optimizer):
+    """Adam: momentum and RMSProp together, with bias correction.
+
+    Every parameter has two running averages (element by element, zero at
+    the start) and its own step count t:
+
+        t     <- t + 1
+        m     <- beta1 * m + (1 - beta1) * g            first moment (mean)
+        s     <- beta2 * s + (1 - beta2) * g**2         second moment
+        m_hat =  m / (1 - beta1**t)                     bias correction
+        s_hat =  s / (1 - beta2**t)
+        theta <- theta - learning_rate * m_hat / (sqrt(s_hat) + epsilon)
+
+    m smooths the direction like momentum, s scales every element like
+    RMSProp. Because both averages start at zero, they are too small in the
+    first steps (after one step m = (1 - beta1) g, a tenth of g for
+    beta1 = 0.9); dividing by 1 - beta**t removes exactly this bias, so the
+    first step is about learning_rate in every element. The step count is
+    stored per parameter, together with m and s, so an update that raises
+    leaves the whole state of that parameter unchanged.
+
+    Same conventions as PyTorch (epsilon outside the square root), so the
+    results can be compared with it.
+
+    Args:
+        parameters (iterable of Parameter): See `Optimizer`. Checked first.
+        learning_rate (float, optional): Step size eta > 0. Default 0.001.
+        beta1 (float, optional): Decay rate of the first moment, in [0, 1).
+            Default 0.9.
+        beta2 (float, optional): Decay rate of the second moment, in [0, 1).
+            Default 0.999.
+        epsilon (float, optional): Small positive number added to the root
+            of the second moment. Default 1e-8.
+
+    Attributes:
+        learning_rate (float): Validated on every assignment, so a
+            learning-rate schedule can change it between steps.
+        beta1 (float): Read-only.
+        beta2 (float): Read-only.
+        epsilon (float): Read-only.
+
+    Raises:
+        TypeError: For invalid `parameters` (see `Optimizer`), or if
+            `learning_rate`, `beta1`, `beta2` or `epsilon` is not a real
+            number.
+        ValueError: For invalid `parameters`, if `learning_rate` or
+            `epsilon` is not finite or not positive, or `beta1` or `beta2`
+            is not in [0, 1).
+    """
+
+    def __init__(self, parameters, learning_rate=0.001, beta1=0.9, beta2=0.999, epsilon=1e-8):
+        super().__init__(parameters)
+        self.learning_rate = learning_rate   # through the validating setter
+        self._beta1 = _decay_rate(beta1, "beta1")
+        self._beta2 = _decay_rate(beta2, "beta2")
+        self._epsilon = _positive_float(epsilon, "epsilon")
+        # Parameter -> (m, s, t), created lazily in _update and stored as one
+        # tuple, so the three values always change together.
+        self._states = {}
+
+    @property
+    def learning_rate(self):
+        """float: Step size eta > 0."""
+        return self._learning_rate
+
+    @learning_rate.setter
+    def learning_rate(self, value):
+        self._learning_rate = _positive_float(value, "learning_rate")
+
+    # Read-only: the bias correction 1 - beta**t assumes the same beta in
+    # all t steps.
+    @property
+    def beta1(self):
+        """float: Decay rate of the first moment, in [0, 1) (read-only)."""
+        return self._beta1
+
+    @property
+    def beta2(self):
+        """float: Decay rate of the second moment, in [0, 1) (read-only)."""
+        return self._beta2
+
+    @property
+    def epsilon(self):
+        """float: Added to the root of the second moment (read-only)."""
+        return self._epsilon
+
+    def _update(self, parameter):
+        """Apply one Adam step to `parameter` (assignment, not in place).
+
+        The state (m, s, t) is stored only after the new value has been
+        assigned, so an update that raises leaves both unchanged.
+        """
+        grad = parameter.grad
+        state = self._states.get(parameter)
+        new_m = (1 - self.beta1) * grad
+        new_s = (1 - self.beta2) * grad**2
+        if state is None:                    # first step: averages start at 0
+            m, s, t = new_m, new_s, 1
+        else:
+            m, s, t = state
+            m, s, t = self.beta1 * m + new_m, self.beta2 * s + new_s, t + 1
+        m_hat = m / (1 - self.beta1**t)
+        s_hat = s / (1 - self.beta2**t)
+        parameter.value = parameter.value - self.learning_rate * m_hat / (np.sqrt(s_hat) + self.epsilon)
+        self._states[parameter] = (m, s, t)
+
+    def __repr__(self):
+        return (f"Adam(learning_rate={self.learning_rate}, beta1={self.beta1}, "
+                f"beta2={self.beta2}, epsilon={self.epsilon}, "
+                f"n_parameters={len(self.parameters)})")

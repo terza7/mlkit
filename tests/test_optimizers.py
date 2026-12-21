@@ -9,6 +9,9 @@ Sections:
     6. The subclass contract.
     7. Momentum: validation, the hand example, a reference implementation,
        state per parameter, schedules, stability limits and speed-up.
+    8. RMSProp and Adam: construction, read-only and validated hyperparameters.
+    9. RMSProp and Adam: the update rules, reference implementations, state,
+       atomicity, scale invariance, convergence and end to end.
 """
 
 import numpy as np
@@ -18,7 +21,7 @@ from mlkit.losses import MSE, BinaryCrossentropy, CategoricalCrossentropy
 from mlkit.neural_network.activations import ReLU, Sigmoid, Softmax, Tanh
 from mlkit.neural_network.layers import Dense
 from mlkit.neural_network.network import Network
-from mlkit.optimizers import SGD, Optimizer
+from mlkit.optimizers import SGD, Adam, Optimizer, RMSProp
 from mlkit.parameter import Parameter
 
 
@@ -840,3 +843,406 @@ def test_xor_is_learned_faster_with_momentum(nesterov):
     with_momentum = loss_after(500, momentum=0.9, nesterov=nesterov)
     assert with_momentum < 0.05
     assert with_momentum < loss_after(500) / 5
+
+
+# =============================================================================
+# 8. RMSProp and Adam: construction
+# =============================================================================
+ADAPTIVE = [RMSProp, Adam]
+
+DEFAULTS = {
+    RMSProp: {"learning_rate": 0.01, "rho": 0.99, "epsilon": 1e-8},
+    Adam: {"learning_rate": 0.001, "beta1": 0.9, "beta2": 0.999, "epsilon": 1e-8},
+}
+
+# (class, hyperparameter, kind): "positive" means finite and > 0, "decay" means [0, 1).
+HYPERPARAMETERS = [
+    (RMSProp, "learning_rate", "positive"), (RMSProp, "rho", "decay"), (RMSProp, "epsilon", "positive"),
+    (Adam, "learning_rate", "positive"), (Adam, "beta1", "decay"), (Adam, "beta2", "decay"),
+    (Adam, "epsilon", "positive"),
+]
+
+INVALID = {
+    "positive": [(0, ValueError, "must be positive"), (-1e-3, ValueError, "must be positive"),
+                 (-0.0, ValueError, "must be positive")],
+    "decay": [(1, ValueError, r"must be in \[0, 1\), got 1.0"), (1.5, ValueError, r"must be in \[0, 1\)"),
+              (-0.1, ValueError, r"must be in \[0, 1\)")],
+}
+INVALID_ANY = [(float("nan"), ValueError, "must be finite"), (float("inf"), ValueError, "must be finite"),
+               (True, TypeError, "must be a real number"), ("0.1", TypeError, "must be a real number"),
+               (None, TypeError, "must be a real number")]
+
+INVALID_CASES = [
+    pytest.param(cls, name, bad, error, message, id=f"{cls.__name__}-{name}-{bad!r}")
+    for cls, name, kind in HYPERPARAMETERS
+    for bad, error, message in INVALID[kind] + INVALID_ANY
+]
+
+
+@pytest.mark.parametrize("cls", ADAPTIVE)
+def test_adaptive_defaults(cls):
+    optimizer = cls([Parameter([1.0], "w")])
+    for name, value in DEFAULTS[cls].items():
+        assert getattr(optimizer, name) == value and type(getattr(optimizer, name)) is float
+
+
+@pytest.mark.parametrize("cls, name, kind", HYPERPARAMETERS)
+@pytest.mark.parametrize("value", [np.float32(0.5), np.int64(0), 0.25])
+def test_valid_hyperparameters_are_stored_as_python_floats(cls, name, kind, value):
+    if kind == "positive" and value == 0:
+        value = np.int64(2)
+    optimizer = cls([Parameter([1.0], "w")], **{name: value})
+    assert getattr(optimizer, name) == float(value) and type(getattr(optimizer, name)) is float
+
+
+@pytest.mark.parametrize("cls, name, bad, error, message", INVALID_CASES)
+def test_invalid_hyperparameters_are_rejected_and_named(cls, name, bad, error, message):
+    with pytest.raises(error, match=f"{name} {message}"):
+        cls([Parameter([1.0], "w")], **{name: bad})
+
+
+@pytest.mark.parametrize("cls", ADAPTIVE)
+@pytest.mark.parametrize("bad, error, message", INVALID["positive"] + INVALID_ANY)
+def test_invalid_learning_rate_assignment_keeps_the_old_value(cls, bad, error, message):
+    optimizer = cls([Parameter([1.0], "w")], learning_rate=0.3)
+    with pytest.raises(error, match=f"learning_rate {message}"):
+        optimizer.learning_rate = bad
+    assert optimizer.learning_rate == 0.3
+
+
+@pytest.mark.parametrize("cls, name", [(cls, name) for cls, name, _ in HYPERPARAMETERS if name != "learning_rate"])
+def test_other_hyperparameters_are_read_only(cls, name):
+    optimizer = cls([Parameter([1.0], "w")])
+    with pytest.raises(AttributeError):
+        setattr(optimizer, name, 0.5)
+    assert getattr(optimizer, name) == DEFAULTS[cls][name]
+
+
+@pytest.mark.parametrize("cls", ADAPTIVE)
+def test_adaptive_parameters_are_checked_first(cls):
+    with pytest.raises(ValueError, match="at least one parameter"):
+        cls([], learning_rate=-1.0, epsilon=-1.0)
+    with pytest.raises(TypeError, match="single Parameter"):
+        cls(Parameter([1.0], "w"))
+
+
+@pytest.mark.parametrize("cls, names", [
+    (RMSProp, ["learning_rate", "rho", "epsilon"]),
+    (Adam, ["learning_rate", "beta1", "beta2", "epsilon"]),
+])
+def test_hyperparameters_are_checked_in_the_order_of_the_arguments(cls, names):
+    bad = {"learning_rate": -1.0, "rho": 2.0, "beta1": 2.0, "beta2": 2.0, "epsilon": -1.0}
+    for i, name in enumerate(names):
+        with pytest.raises(ValueError, match=f"^{name} "):
+            cls([Parameter([1.0], "w")], **{n: bad[n] for n in names[i:]})
+
+
+@pytest.mark.parametrize("cls, expected", [
+    (RMSProp, "RMSProp(learning_rate=0.01, rho=0.99, epsilon=1e-08, n_parameters=2)"),
+    (Adam, "Adam(learning_rate=0.001, beta1=0.9, beta2=0.999, epsilon=1e-08, n_parameters=2)"),
+])
+def test_adaptive_repr(cls, expected):
+    assert repr(cls([Parameter([1.0], "a"), Parameter([2.0], "b")])) == expected
+
+
+@pytest.mark.parametrize("cls", ADAPTIVE)
+def test_adaptive_step_needs_every_gradient(cls):
+    a, b = parameter_with_grad([1.0], [1.0], "a"), Parameter([2.0], "b")
+    optimizer = cls([a, b])
+    with pytest.raises(RuntimeError, match="'b' has no gradient"):
+        optimizer.step()
+    assert a.value[0] == 1.0 and b.value[0] == 2.0
+
+
+# =============================================================================
+# 9. RMSProp and Adam: the update rules
+# =============================================================================
+def reference_rmsprop(values, gradients, learning_rates, rho, epsilon):
+    """Textbook RMSProp with zero-initialized averages, written independently."""
+    values = [np.array(v, dtype=float) for v in values]
+    averages = [np.zeros_like(v) for v in values]
+    for step_gradients, eta in zip(gradients, learning_rates):
+        for i, g in enumerate(step_gradients):
+            averages[i] = rho * averages[i] + (1 - rho) * g * g
+            values[i] = values[i] - eta * g / (np.sqrt(averages[i]) + epsilon)
+    return values
+
+
+def reference_adam(values, gradients, learning_rates, beta1, beta2, epsilon):
+    """Textbook Adam (Kingma and Ba, Algorithm 1) with one global step count."""
+    values = [np.array(v, dtype=float) for v in values]
+    first = [np.zeros_like(v) for v in values]
+    second = [np.zeros_like(v) for v in values]
+    for t, (step_gradients, eta) in enumerate(zip(gradients, learning_rates), start=1):
+        for i, g in enumerate(step_gradients):
+            first[i] = beta1 * first[i] + (1 - beta1) * g
+            second[i] = beta2 * second[i] + (1 - beta2) * g * g
+            m_hat = first[i] / (1 - beta1**t)
+            s_hat = second[i] / (1 - beta2**t)
+            values[i] = values[i] - eta * m_hat / (np.sqrt(s_hat) + epsilon)
+    return values
+
+
+def run_optimizer(optimizer, parameters, gradients, learning_rates=None):
+    for t, step_gradients in enumerate(gradients):
+        if learning_rates is not None:
+            optimizer.learning_rate = learning_rates[t]
+        for parameter, grad in zip(parameters, step_gradients):
+            parameter.grad = grad
+        optimizer.step()
+
+
+def random_problem(seed, steps=12, shapes=((3, 2), (2,), (1, 4))):
+    g = rng(seed)
+    start = [g.normal(size=shape) for shape in shapes]
+    gradients = [[g.normal(size=shape) for shape in shapes] for _ in range(steps)]
+    return start, gradients
+
+
+def run_constant(cls, grad, steps=3, **kwargs):
+    parameter = Parameter([0.0], "w")
+    optimizer = cls([parameter], **kwargs)
+    trajectory = []
+    for _ in range(steps):
+        parameter.grad = [grad]
+        optimizer.step()
+        trajectory.append(parameter.value[0])
+    return trajectory
+
+
+def test_rmsprop_hand_example():
+    """eta = 0.01, rho = 0.99, g = 1: s = 0.01, 0.0199, 0.029701."""
+    expected, theta = [], 0.0
+    for s in [0.01, 0.0199, 0.029701]:
+        theta -= 0.01 / (np.sqrt(s) + 1e-8)
+        expected.append(theta)
+    np.testing.assert_allclose(run_constant(RMSProp, 1.0), expected, rtol=1e-13)
+
+
+def test_rmsprop_first_step_is_learning_rate_over_sqrt_one_minus_rho():
+    """s = (1 - rho) g^2, so the first step is eta / sqrt(1 - rho) whatever g is."""
+    for grad in [1e-3, 1.0, -250.0]:
+        step = run_constant(RMSProp, grad, steps=1, learning_rate=0.01, rho=0.99, epsilon=1e-300)[0]
+        assert step == pytest.approx(-np.sign(grad) * 0.1, rel=1e-12)
+
+
+def test_adam_hand_example():
+    """With a constant gradient the bias correction is exact: m_hat = g, s_hat = g^2."""
+    trajectory = run_constant(Adam, 2.0, learning_rate=0.1)
+    np.testing.assert_allclose(trajectory, [-0.1, -0.2, -0.3], rtol=1e-8)
+    assert trajectory[0] == -0.1 * 2.0 / (2.0 + 1e-8)
+
+
+def test_adam_first_step_is_the_learning_rate_in_every_element():
+    """Bias correction: m_hat = g, s_hat = g^2 after one step, so the step is eta * g / (|g| + eps)."""
+    grad = np.array([1e-4, -3.0, 250.0, 0.5])
+    parameter = parameter_with_grad(np.zeros(4), grad)
+    Adam([parameter], learning_rate=0.01).step()
+    np.testing.assert_allclose(parameter.value, -0.01 * grad / (np.abs(grad) + 1e-8), rtol=1e-12)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_rmsprop_matches_a_reference_implementation(seed):
+    start, gradients = random_problem(seed)
+    learning_rates = [0.01] * 6 + [0.003] * 6                    # a schedule halfway
+    parameters = [Parameter(v, f"p{i}") for i, v in enumerate(start)]
+    optimizer = RMSProp(parameters, rho=0.9, epsilon=1e-6)
+    run_optimizer(optimizer, parameters, gradients, learning_rates)
+    for parameter, value in zip(parameters, reference_rmsprop(start, gradients, learning_rates, 0.9, 1e-6)):
+        np.testing.assert_allclose(parameter.value, value, rtol=1e-13, atol=1e-15)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("beta1, beta2", [(0.9, 0.999), (0.5, 0.8), (0.0, 0.99)])
+def test_adam_matches_a_reference_implementation(seed, beta1, beta2):
+    start, gradients = random_problem(seed)
+    learning_rates = [0.01] * 6 + [0.003] * 6
+    parameters = [Parameter(v, f"p{i}") for i, v in enumerate(start)]
+    optimizer = Adam(parameters, beta1=beta1, beta2=beta2, epsilon=1e-6)
+    run_optimizer(optimizer, parameters, gradients, learning_rates)
+    expected = reference_adam(start, gradients, learning_rates, beta1, beta2, 1e-6)
+    for parameter, value in zip(parameters, expected):
+        np.testing.assert_allclose(parameter.value, value, rtol=1e-13, atol=1e-15)
+
+
+@pytest.mark.parametrize("cls", ADAPTIVE)
+@pytest.mark.parametrize("scale", [1e-3, 1e4])
+def test_scaling_the_gradients_does_not_change_the_steps(cls, scale):
+    """The step divides by the root mean square, so it does not depend on the scale of g."""
+    start, gradients = random_problem(5, steps=8)
+    trajectories = []
+    for factor in [1.0, scale]:
+        parameters = [Parameter(v, f"p{i}") for i, v in enumerate(start)]
+        optimizer = cls(parameters, learning_rate=0.01, epsilon=1e-300)
+        run_optimizer(optimizer, parameters, [[factor * g for g in step] for step in gradients])
+        trajectories.append([p.value for p in parameters])
+    for a, b in zip(*trajectories):
+        np.testing.assert_allclose(a, b, rtol=1e-12)
+
+
+@pytest.mark.parametrize("cls", ADAPTIVE)
+def test_a_zero_gradient_gives_a_zero_step_thanks_to_epsilon(cls):
+    parameter = parameter_with_grad([1.0, 2.0], [0.0, 1.0])
+    optimizer = cls([parameter])
+    optimizer.step()
+    parameter.grad = [0.0, 1.0]
+    optimizer.step()
+    assert parameter.value[0] == 1.0 and parameter.value[1] < 2.0
+
+
+@pytest.mark.parametrize("cls", ADAPTIVE)
+def test_epsilon_is_added_outside_the_square_root(cls):
+    """A tiny gradient with a large epsilon: the step is about eta * g / epsilon (PyTorch)."""
+    trajectory = run_constant(cls, 1e-6, steps=1, learning_rate=1.0, epsilon=1.0)
+    root = 1e-6 if cls is Adam else np.sqrt(0.01) * 1e-6       # sqrt(s_hat) or sqrt(s)
+    assert trajectory[0] == pytest.approx(-1e-6 / (root + 1.0), rel=1e-12)
+
+
+@pytest.mark.parametrize("cls", ADAPTIVE)
+def test_each_parameter_has_its_own_state(cls):
+    """Parameter b gets the same gradients as a lone parameter would: a's do not leak into it."""
+    start, gradients = random_problem(7, steps=5, shapes=((2,), (2,)))
+    a, b = Parameter(start[0], "a"), Parameter(start[1], "b")
+    run_optimizer(cls([a, b]), [a, b], gradients)
+    alone = Parameter(start[1], "b")
+    run_optimizer(cls([alone]), [alone], [[step[1]] for step in gradients])
+    np.testing.assert_array_equal(b.value, alone.value)
+
+
+@pytest.mark.parametrize("cls", ADAPTIVE)
+def test_two_optimizers_on_the_same_parameter_keep_separate_states(cls):
+    together = Parameter([0.0], "w")
+    first, second = cls([together]), cls([together])
+    together.grad = [1.0]
+    first.step()
+    together.grad = [1.0]
+    second.step()                     # its own first step
+    single = run_constant(cls, 1.0, steps=1)[0]
+    assert together.value[0] == 2 * single
+
+
+@pytest.mark.parametrize("cls, state", [(RMSProp, "_averages"), (Adam, "_states")])
+def test_state_is_created_lazily(cls, state):
+    parameter = parameter_with_grad([1.0], [1.0])
+    optimizer = cls([parameter])
+    assert getattr(optimizer, state) == {}
+    optimizer.step()
+    assert list(getattr(optimizer, state)) == [parameter]
+
+
+def test_adam_counts_steps_per_parameter():
+    parameter = parameter_with_grad([1.0], [1.0])
+    optimizer = Adam([parameter])
+    for expected in [1, 2, 3]:
+        optimizer.step()
+        parameter.grad = [1.0]
+        assert optimizer._states[parameter][2] == expected
+
+
+@pytest.mark.parametrize("cls", ADAPTIVE)
+def test_a_failed_update_leaves_value_and_state_unchanged(cls):
+    """The overflow happens in the assignment, after the new state has been computed."""
+    parameter = parameter_with_grad([-1e308], [1.0])
+    optimizer = cls([parameter], learning_rate=1.0)
+    optimizer.step()
+    state_name = "_averages" if cls is RMSProp else "_states"
+    before = getattr(optimizer, state_name)[parameter]
+    value = parameter.value
+    optimizer.learning_rate = 1e308
+    parameter.grad = [1.0]
+    with np.errstate(over="raise"), pytest.raises(FloatingPointError):
+        optimizer.step()
+    assert parameter.value is value
+    assert getattr(optimizer, state_name)[parameter] is before
+
+
+@pytest.mark.parametrize("cls", ADAPTIVE)
+def test_adaptive_steps_assign_new_arrays_and_never_modify_old_ones(cls):
+    parameter = parameter_with_grad([1.0, 2.0], [0.5, -0.5])
+    optimizer = cls([parameter], learning_rate=0.1)
+    old_values = []
+    for _ in range(3):
+        old_values.append(parameter.value)
+        optimizer.step()
+        parameter.grad = [0.5, -0.5]
+    np.testing.assert_array_equal(old_values[0], [1.0, 2.0])
+    assert all(a is not b for a, b in zip(old_values, old_values[1:]))
+    assert parameter.value.shape == (2,) and parameter.value.dtype == np.float64
+
+
+@pytest.mark.parametrize("cls", ADAPTIVE)
+def test_gradients_are_cleared_and_reused_gradients_rejected(cls):
+    parameter = parameter_with_grad([1.0], [1.0])
+    optimizer = cls([parameter])
+    optimizer.step()
+    assert parameter.grad is None
+    with pytest.raises(RuntimeError, match="call backward"):
+        optimizer.step()
+
+
+def steps_on_quadratic(cls, curvatures, tolerance=1e-6, max_steps=20000, **kwargs):
+    parameter = Parameter(np.ones(len(curvatures)), "theta")
+    optimizer = cls([parameter], **kwargs)
+    for step in range(1, max_steps + 1):
+        parameter.grad = np.asarray(curvatures) * parameter.value
+        optimizer.step()
+        if np.all(np.abs(parameter.value) < tolerance):
+            return step
+    return None
+
+
+@pytest.mark.parametrize("cls, learning_rate", [(Adam, 0.05), (RMSProp, 0.01)])
+def test_convergence_does_not_depend_on_the_condition_number(cls, learning_rate):
+    """Each coordinate is scaled by its own gradient size, so curvatures 1, 100 and 10^4
+    need the same number of steps; plain SGD needs about kappa times more."""
+    counts = [steps_on_quadratic(cls, [1.0, c], learning_rate=learning_rate) for c in [1.0, 100.0, 1e4]]
+    assert counts[0] is not None and counts[0] < 500
+    assert counts[0] == counts[1] == counts[2]
+    assert steps_on_quadratic(SGD, [1.0, 1e4], learning_rate=1e-4) is None
+
+
+@pytest.mark.parametrize("cls, kwargs", [
+    (RMSProp, {"learning_rate": 0.01, "rho": 0.9}),
+    (Adam, {"learning_rate": 0.01, "beta1": 0.8, "beta2": 0.95}),
+])
+def test_training_a_network_equals_the_reference(cls, kwargs):
+    def build():
+        g = rng(5)
+        return Network([Dense(3, 4, random_generator=g), Tanh(), Dense(4, 2, random_generator=g)])
+
+    X, Y = rng(6).normal(size=(5, 3)), rng(7).normal(size=(5, 2))
+    network, by_hand = build(), build()
+    optimizer = cls(network.parameters, **kwargs)
+    state = [[np.zeros_like(p.value), np.zeros_like(p.value)] for p in by_hand.parameters]
+    for t in range(1, 11):
+        train_step(network, MSE(), optimizer, X, Y)
+        by_hand.backward(MSE().gradient(Y, by_hand.forward(X)))
+        for (m, s), parameter in zip(state, by_hand.parameters):
+            g = parameter.grad
+            if cls is RMSProp:
+                s[:] = 0.9 * s + 0.1 * g * g
+                step = g / (np.sqrt(s) + 1e-8)
+            else:
+                m[:] = 0.8 * m + 0.2 * g
+                s[:] = 0.95 * s + 0.05 * g * g
+                step = (m / (1 - 0.8**t)) / (np.sqrt(s / (1 - 0.95**t)) + 1e-8)
+            parameter.value = parameter.value - 0.01 * step
+    for a, b in zip(network.parameters, by_hand.parameters):
+        np.testing.assert_allclose(a.value, b.value, rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("cls, learning_rate", [(Adam, 0.05), (RMSProp, 0.01)])
+def test_xor_is_learned_faster_than_with_plain_sgd(cls, learning_rate):
+    def loss_after(optimizer_class, **kwargs):
+        g = rng(0)
+        network = Network([Dense(2, 8, random_generator=g), Tanh(), Dense(8, 1, random_generator=g), Sigmoid()])
+        optimizer = optimizer_class(network.parameters, **kwargs)
+        for _ in range(300):
+            train_step(network, BinaryCrossentropy(), optimizer, X, Y)
+        return BinaryCrossentropy().value(Y, network.forward(X))
+
+    X = np.array([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]])
+    Y = np.array([[0.0], [1.0], [1.0], [0.0]])
+    adaptive = loss_after(cls, learning_rate=learning_rate)
+    assert adaptive < 0.01
+    assert adaptive < loss_after(SGD, learning_rate=0.1) / 20
