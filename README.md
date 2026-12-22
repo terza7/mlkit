@@ -12,7 +12,7 @@ Contents so far:
   Swish, GELU, Softmax
 - initializers: Zeros, RandomNormal, RandomUniform, LeCun / He / Glorot
   (normal and uniform)
-- `Parameter`, the `Dense` layer, the `Network` container and `Module` for
+- `Parameter`, the `Dense` and `Dropout` layers, the `Network` container and `Module` for
   networks with a free-form `forward` (skip connections, branches, shared
   layers)
 - optimizers: SGD (momentum, Nesterov), AdaGrad, RMSProp, Adam, AdamW

@@ -50,8 +50,8 @@ than $N$. This holds only in inference mode: a layer such as batch
 normalization would compute statistics of the batch in training mode.
 
 \paragraph{Inference mode and order.} \code{predict} always passes
-\code{training=False}, so a dropout layer (Section~\ref{sec:training-later})
-will be switched off, and it never shuffles, so output row $n$ belongs to
+\code{training=False}, so a dropout layer (Section~\ref{sec:dropout})
+is switched off, and it never shuffles, so output row $n$ belongs to
 input row $n$.
 
 \subsection{Evaluation}
@@ -227,8 +227,7 @@ purpose of \code{fit}.
 
 The loop is deliberately minimal. Callbacks (early stopping, learning rate
 schedules, gradient clipping, checkpoints) will hook into the end of an
-epoch and of a step; dropout will use the \code{training} flag that the loop
-already passes; and further optimizers only replace \code{SGD}, since
+epoch and of a step, and further optimizers only replace \code{SGD}, since
 \code{fit} uses nothing but \code{optimizer.step()}.
 
 \subsection{Tests}

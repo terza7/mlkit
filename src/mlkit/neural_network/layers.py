@@ -1,4 +1,4 @@
-"""Layers with trainable parameters.
+"""The layers of a multilayer perceptron: `Dense` and `Dropout`.
 
 `Dense` is the fully connected (affine) layer of a multilayer perceptron:
 
@@ -8,6 +8,8 @@ for a batch ``X`` of shape ``(n_samples, input_dim)``, weights ``W`` of shape
 ``(input_dim, output_dim)`` and a bias ``b`` of shape ``(output_dim,)``
 (added to every row). It has no built-in activation: activations are
 separate layers, e.g. ``[Dense(4, 8, ...), ReLU(), Dense(8, 3, ...), Softmax()]``.
+
+`Dropout` sets random elements to zero while training, against overfitting.
 
 Layer protocol (shared with the activations)
 --------------------------------------------
@@ -22,14 +24,15 @@ Layer protocol (shared with the activations)
 * No method modifies its arguments in place; ``forward`` caches its input by
   reference, so callers must not modify it before the matching ``backward``.
 
-Math and derivations: docs/chapters/layers.tex.
+Math and derivations: docs/chapters/layers.tex and docs/chapters/dropout.tex.
 """
 
 import numpy as np
 
-from mlkit._validation import as_float_array, positive_int
+from mlkit._validation import as_float_array, finite_float, positive_int
+from mlkit.neural_network.activations import Activation
 from mlkit.neural_network.initializers import GlorotUniform, Zeros
-from mlkit.neural_network.module import Layer, grad_enabled
+from mlkit.neural_network.module import Layer, check_training, grad_enabled
 from mlkit.parameter import Parameter
 
 
@@ -171,3 +174,74 @@ class Dense(Layer):
 
     def __repr__(self):
         return f"Dense(input_dim={self.input_dim}, output_dim={self.output_dim})"
+
+
+class Dropout(Activation):
+    """Inverted dropout: zero random elements while training.
+
+    With ``training=True`` every element is dropped with probability `rate`,
+    independently of the others, and the kept ones are divided by
+    ``1 - rate``:
+
+        y = m * x / (1 - rate),    m = 1 with probability 1 - rate, else 0
+
+    so the expected value of ``y`` is ``x``. With ``training=False`` the
+    layer is the identity. `backward` uses the mask of the last `forward`:
+
+        dL/dx = m * g / (1 - rate)
+
+    Usual place: after the activation of a hidden layer, never after the
+    output layer. The checks and the call order are those of `Activation`,
+    since dropout too acts element by element and has no parameters.
+
+    Args:
+        rate (float): Probability of dropping an element, in [0, 1). Note
+            that it is not the probability of keeping it.
+        random_generator (np.random.Generator): Keyword-only, required.
+            Every forward pass with ``training=True`` draws a new mask from
+            it (nothing is drawn if ``rate`` is 0). It is stored by
+            reference and may be shared with other layers.
+
+    Attributes:
+        rate (float): As given.
+
+    Raises:
+        TypeError: If `rate` is not a real number or `random_generator` is
+            not an ``np.random.Generator``; in `forward`, if `training` is
+            not a bool.
+        ValueError: If `rate` is outside [0, 1).
+    """
+
+    def __init__(self, rate, *, random_generator):
+        self.rate = finite_float(rate, "rate")
+        if not 0.0 <= self.rate < 1.0:
+            raise ValueError(f"rate must be in [0, 1), got {self.rate}")
+        if not isinstance(random_generator, np.random.Generator):
+            raise TypeError(
+                "random_generator must be a np.random.Generator (e.g. np.random.default_rng(0)), "
+                f"got {type(random_generator).__name__}"
+            )
+        self._random_generator = random_generator
+        self._kept = None  # boolean mask of the last forward; None: identity
+
+    def _forward(self, input_array, training):
+        check_training(training)
+        if not training or self.rate == 0.0:
+            self._kept = None
+            return input_array.copy()  # never shares memory with the input
+        # random() is in [0, 1), so P(random() >= rate) = 1 - rate.
+        kept = self._random_generator.random(input_array.shape) >= self.rate
+        output = self._drop(input_array, kept)
+        self._kept = kept
+        return output
+
+    def _backward(self, upstream_grad):
+        return upstream_grad if self._kept is None else self._drop(upstream_grad, self._kept)
+
+    def _drop(self, array, kept):
+        # `where` skips the dropped elements: they stay exactly 0, even for
+        # NaN or infinity, for which a product with 0 would be NaN.
+        return np.divide(array, 1.0 - self.rate, out=np.zeros_like(array), where=kept)
+
+    def __repr__(self):
+        return f"Dropout(rate={self.rate})"

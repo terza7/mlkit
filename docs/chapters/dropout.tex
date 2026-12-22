@@ -1,0 +1,144 @@
+% Documents the class Dropout in src/mlkit/neural_network/layers.py.
+\section{Dropout (\texttt{neural\_network/layers.py})}
+\label{sec:dropout}
+
+\subsection{Idea}
+
+A network with many parameters can memorize the training data: the training
+loss keeps falling while the validation loss rises (\emph{overfitting},
+Section~\ref{sec:fit}). \emph{Dropout} sets every element of a hidden layer
+to zero with probability $p$ in every training step, each time a different
+random choice. A unit can then not rely on particular other units being
+present, so the network has to spread what it learns over many of them.
+\begin{verbatim}
+Network([Dense(784, 256, random_generator=rng), ReLU(),
+         Dropout(0.2, random_generator=rng),
+         Dense(256, 10, random_generator=rng), Softmax()])
+\end{verbatim}
+Dropout belongs after the activation of a hidden layer, not after the output
+layer, where it would delete predictions.
+
+\subsection{Forward pass}
+
+With \texttt{training=True}, for every element $x_i$ independently,
+\begin{equation}
+  \label{eq:dropout}
+  y_i = \frac{m_i}{1-p}\, x_i, \qquad
+  m_i = \begin{cases} 0 & \text{with probability } p,\\
+                      1 & \text{with probability } 1-p. \end{cases}
+\end{equation}
+With \texttt{training=False} the layer is the identity, $y = x$.
+
+\paragraph{Why divide by $1-p$.} Since $\mathbb{E}[m_i] = 1-p$,
+\[
+  \mathbb{E}[y_i] = \frac{1-p}{1-p}\, x_i = x_i :
+\]
+the next layer sees inputs of the same average size in both modes. Without
+the division, its inputs would be larger by the factor $1/(1-p)$ at
+prediction time than in training. The original formulation multiplied by
+$1-p$ at prediction time instead; scaling during training
+(\emph{inverted dropout}) leaves inference without any extra work.
+
+\paragraph{Noise.} Dropout changes the variance, not the mean:
+\[
+  \operatorname{Var}[y_i] = \frac{x_i^2}{(1-p)^2}\, p(1-p) = \frac{p}{1-p}\, x_i^2 .
+\]
+For $p = 0.2$ the factor is $0.25$, for $p = 0.5$ it is $1$, and it grows
+without bound as $p \to 1$. This is why $p = 1$ is not allowed and why a
+large $p$ slows learning down.
+
+\subsection{Backward pass}
+
+For a fixed mask~\eqref{eq:dropout} is linear in $x$, with
+$\partial y_i/\partial x_i = m_i/(1-p)$, so for the upstream gradient $g$
+\[
+  \frac{\partial L}{\partial x_i} = \frac{m_i}{1-p}\, g_i .
+\]
+It must be the mask of the forward pass: a new one would give the gradient of
+another function. A dropped element had no influence on the loss and gets the
+gradient $0$.
+
+\subsection{Design decisions}
+\label{sec:dropout-design}
+
+\begin{itemize}
+  \item \code{rate} is the probability of \emph{dropping}, as in PyTorch and
+        Keras. It must be in $[0, 1)$; with $0$ the layer is the identity.
+  \item The mask is \texttt{random() >= rate}. \texttt{random()} returns
+        values in $[0,1)$, so the probability of keeping is $1-p$. It is
+        stored as booleans, one byte per element instead of eight.
+  \item Dropped elements are not computed at all, so they are exactly $0$ even
+        if the input is infinite or NaN (where $0 \cdot \infty$ is NaN).
+  \item The generator is explicit and required, as everywhere. Every
+        training pass takes new numbers from it; inference takes none, so
+        validating more often does not change the training.
+  \item \code{training} must be a \code{bool}. \code{Dropout} is the first
+        layer that depends on it.
+  \item \code{Dropout} is a subclass of \code{Activation}: it also works
+        element by element without parameters, and inherits the checks, the
+        call order and \code{no_grad} (Section~\ref{sec:no-grad}).
+\end{itemize}
+
+\paragraph{Consequence for the reported losses.} The training loss of
+\code{fit} is measured with dropout, the validation loss without. The training
+loss can therefore be the larger one, which is not a mistake.
+
+\subsection{Effect on MNIST}
+\label{sec:dropout-mnist}
+
+The network of the MNIST example, Adam with $\eta = 0.001$, 10 epochs,
+\code{Dropout} after both hidden activations; two seeds for the weights, the
+batches and the masks:
+\begin{center}
+\begin{tabular}{cc cccc c}
+  & & train loss & \multicolumn{2}{c}{validation loss} & val.\ accuracy & test accuracy \\
+  $p$ & seed & epoch 10 & lowest & epoch 10 & epoch 10 & epoch 10 \\ \hline
+  0   & 0 & 0.014 & 0.082 & 0.110 & 0.9787 & 0.9803 \\
+  0   & 1 & 0.015 & 0.087 & 0.109 & 0.9743 & 0.9737 \\
+  0.2 & 0 & 0.038 & 0.069 & 0.069 & 0.9818 & 0.9827 \\
+  0.2 & 1 & 0.039 & 0.074 & 0.074 & 0.9795 & 0.9796 \\
+  0.5 & 0 & 0.113 & 0.077 & 0.077 & 0.9772 & 0.9777 \\
+  0.5 & 1 & 0.108 & 0.082 & 0.082 & 0.9752 & 0.9779
+\end{tabular}
+\end{center}
+Without dropout the validation loss reaches its minimum in epoch 7 and then
+rises. With dropout epoch 10 has the lowest validation loss (to three decimals)
+for both rates and seeds.
+$p = 0.2$ also gives the best accuracy. $p = 0.5$ still improves in epoch 10
+and would need more epochs or a larger network. Two seeds show the effect on
+the loss clearly; the differences in accuracy, a few tenths of a percent, are
+of the same size as those between seeds.
+
+\subsection{Tests}
+\label{sec:dropout-tests}
+
+The tests are in \code{tests/test_dropout.py}.
+
+\begingroup
+\raggedright
+\begin{enumerate}
+  \item \emph{Construction:} valid and invalid rates and generators.
+  \item \emph{Forward:} the formula for three rates and four shapes; the
+        dropped fraction and the mean of 200\,000 elements within five
+        standard deviations; an own draw per element and a new mask per
+        pass; inference is the identity and draws nothing; NaN and infinity:
+        \code{test_fraction_of_dropped_elements_and_the_mean}.
+  \item \emph{Backward:} mask and scale of the last forward pass; finite
+        differences through a network in both modes. The generator is reset
+        before every forward pass, otherwise each would measure a different
+        function: \code{test_gradients_match_finite_differences}.
+  \item \emph{Contract:} types, shapes, call order, a failed forward,
+        \code{no_grad} with \texttt{training=True}, no modified arguments.
+  \item \emph{In networks:} one layer used twice in a \code{Module} keeps both
+        masks; \code{fit} is reproducible, and \code{predict} and
+        \code{evaluate} do not drop:
+        \code{test_fit_drops_while_training_but_predict_and_evaluate_do_not}.
+\end{enumerate}
+\endgroup
+
+\paragraph{Mutation testing.} 28 bugs were injected: the rate used as the
+probability of keeping, missing or wrong scaling in either direction, one draw
+per row or column, a mask that never changes, a new mask or none in
+\code{backward}, dropout active in inference, an old mask kept after
+inference, global randomness, a copied generator, writing into the input and
+every missing check. Every one makes a test fail.
