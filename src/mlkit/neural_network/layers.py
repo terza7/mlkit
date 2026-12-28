@@ -70,6 +70,12 @@ class Dense(Layer):
             with ``shape = (1, output_dim)`` (initializers produce 2-D
             arrays) and the result is flattened to ``(output_dim,)``.
             Default `Zeros`.
+        weight_regularizer (optional): Penalty on the weights, e.g.
+            ``L2(1e-4)`` from `mlkit.regularizers`, applied by `fit` (a
+            hand-written loop calls `add_penalty_gradients`). `backward`
+            itself computes the gradient of the data loss only. The bias is
+            never penalized: it shifts the output and does not make the
+            function more complicated. Default None.
 
     Attributes:
         input_dim (int), output_dim (int): The layer sizes.
@@ -79,13 +85,14 @@ class Dense(Layer):
     Raises:
         TypeError: If a size is not an integer, `random_generator` is not an
             ``np.random.Generator``, an initializer is not callable or
-            returns non-real data.
+            returns non-real data, or `weight_regularizer` is not a
+            regularizer.
         ValueError: If a size is not positive or an initializer returns the
             wrong shape.
     """
 
     def __init__(self, input_dim, output_dim, *, random_generator,
-                 weight_initializer=None, bias_initializer=None):
+                 weight_initializer=None, bias_initializer=None, weight_regularizer=None):
         self.input_dim = positive_int(input_dim, "input_dim")
         self.output_dim = positive_int(output_dim, "output_dim")
         if not isinstance(random_generator, np.random.Generator):
@@ -99,7 +106,7 @@ class Dense(Layer):
         weights = _initial_value(weight_initializer, (self.input_dim, self.output_dim),
                                  random_generator, "weight_initializer")
         bias = _initial_value(bias_initializer, (1, self.output_dim), random_generator, "bias_initializer")
-        self.weights = Parameter(weights, "weights")
+        self.weights = Parameter(weights, "weights", weight_regularizer)
         self.bias = Parameter(bias.reshape(self.output_dim), "bias")
         self._input = None            # X of the last successful forward
         self._forward_weights = None  # W used in that forward

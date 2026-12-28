@@ -1,0 +1,155 @@
+% Documents src/mlkit/regularizers.py.
+\section{Weight penalties (\texttt{regularizers.py})}
+\label{sec:regularizers}
+
+\subsection{Idea of the file}
+
+Dropout (Section~\ref{sec:dropout}) fights overfitting with noise. A weight
+penalty does it by making large weights expensive: a network with small
+weights changes its output slowly when the input changes, so it cannot bend
+around single training samples. Instead of the data loss $L$, training
+minimizes the \emph{objective}
+\begin{equation}
+  \label{eq:objective}
+  J(\theta) = L(\theta) + \sum_{W} R(W),
+\end{equation}
+where the sum runs over the regularized weight matrices. A layer gets its
+penalty when it is created, and \code{fit} does the rest:
+\begin{verbatim}
+Dense(784, 256, random_generator=rng, weight_regularizer=L2(1e-4))
+\end{verbatim}
+
+\subsection{L2}
+\label{sec:l2}
+
+\[
+  R(W) = \frac{\lambda}{2} \sum_{i,j} W_{ij}^2, \qquad
+  \frac{\partial R}{\partial W_{ij}} = \lambda W_{ij} .
+\]
+The pull toward zero is proportional to the weight. With plain SGD the step is
+\[
+  W \gets W - \eta\,(\nabla_W L + \lambda W)
+    = (1 - \eta\lambda)\, W - \eta \nabla_W L ,
+\]
+so every weight first shrinks by the same fraction: \emph{weight decay}. The
+factor $\frac12$ is a convention that makes the gradient $\lambda W$. Some
+libraries leave it out and need half the $\lambda$ for the same effect.
+
+\paragraph{A case with a closed form.} For one linear layer without bias and
+the MSE $\frac1N\norm{XW-Y}^2$, setting the gradient of~\eqref{eq:objective}
+to zero gives ridge regression,
+\[
+  \Bigl(\tfrac{2}{N} X^\top X + \lambda I\Bigr) W = \tfrac{2}{N} X^\top Y .
+\]
+The matrix is invertible for every $\lambda > 0$, even if $X^\top X$ is not. A
+test trains such a layer with \code{fit} and compares it with this solution.
+
+\subsection{L1}
+\label{sec:l1}
+
+\[
+  R(W) = \lambda \sum_{i,j} |W_{ij}|, \qquad
+  \frac{\partial R}{\partial W_{ij}} = \lambda \operatorname{sign}(W_{ij})
+  \quad (W_{ij} \ne 0).
+\]
+The pull is $\lambda$ whatever the size of the weight. It stays the same near
+zero, where the pull of L2 vanishes, so weights that the data do not need
+end up near zero. At $W_{ij} = 0$ the derivative does not exist; $0$ is used,
+which lies in the subdifferential $[-\lambda, \lambda]$ so the
+penalty alone never moves a weight away from zero.
+
+\paragraph{Near zero, not zero.} A step of fixed size jumps over zero and
+back, so the weights oscillate around it instead of stopping there. Exact
+zeros need a different update (soft thresholding), which the optimizers do not
+have.
+
+\subsection{Design decisions}
+\label{sec:regularizers-design}
+
+\paragraph{The penalty belongs to the parameter.} A layer stores the
+regularizer in the \code{Parameter} of its weights, and \code{backward} still computes
+the gradient of the data loss only. Adding the penalty in \code{backward}
+would be wrong for a layer used twice in a \code{Module}: the tape adds the
+gradients of both uses (Section~\ref{sec:tape}), so the penalty would count
+twice, while $R(W)$ appears once in~\eqref{eq:objective}. The function
+\code{add_penalty_gradients} adds it once per parameter, after the backward
+pass.
+
+\paragraph{Hand-written loops} must call it themselves:
+\begin{verbatim}
+network.backward(loss.gradient(y, outputs))
+add_penalty_gradients(network.parameters)
+optimizer.step()
+\end{verbatim}
+Without the middle line the regularizers have no effect.
+
+\paragraph{Loss and penalty are reported separately.} The history of
+\code{fit} contains \texttt{loss} (the data loss) and, if any weight is
+regularized, \texttt{penalty}; their sum is the objective. \texttt{loss} can
+then be compared with \texttt{val\_loss} and with a run without
+regularization. The divergence check uses the sum.
+
+\paragraph{No penalty on the bias.} The bias shifts the output of a unit; it
+does not make the function steeper. Penalizing it would only pull the average
+of the outputs toward zero.
+
+\paragraph{L2 with Adam is not AdamW.} The gradient of the penalty goes through
+the averages of Adam and is divided by $\sqrt{\hat s}$
+(Section~\ref{sec:optimizers}), so the shrinkage depends on the size of the
+gradients, and the same $\lambda$ means something else than the
+\code{weight_decay} of \code{AdamW}. Using both at once regularizes twice.
+
+\paragraph{Own regularizers.} Any object with \code{value(weights)} and
+\code{gradient(weights)} works.
+
+\subsection{Effect on MNIST}
+\label{sec:regularizers-mnist}
+
+The setup of Section~\ref{sec:dropout-mnist} (Adam, 10 epochs, seeds 0 / 1)
+with a penalty on all three weight matrices instead of dropout. ``Small'' is
+the share of weights with $|w| < 10^{-3}$.
+\begin{center}
+\begin{tabular}{l cccc}
+  & \multicolumn{2}{c}{validation loss} & test accuracy & small \\
+  penalty & lowest & epoch 10 & epoch 10 & seed 0 \\ \hline
+  none            & 0.082 / 0.087 & 0.110 / 0.109 & 0.9803 / 0.9737 & 1\,\% \\
+  L2, $10^{-4}$   & 0.082 / 0.084 & 0.087 / 0.097 & 0.9783 / 0.9742 & 27\,\% \\
+  L2, $10^{-3}$   & 0.085 / 0.087 & 0.085 / 0.096 & 0.9778 / 0.9731 & 49\,\% \\
+  L1, $10^{-5}$   & 0.078 / 0.080 & 0.103 / 0.081 & 0.9757 / 0.9784 & 43\,\% \\
+  dropout 0.2     & 0.069 / 0.074 & 0.069 / 0.074 & 0.9827 / 0.9796 & --
+\end{tabular}
+\end{center}
+Every penalty lowers the validation loss of the last epoch, so there is less
+overfitting, but the loss fluctuates from epoch to epoch, and the accuracy
+does not improve beyond the difference between the seeds. For this network
+dropout is clearly the better choice.
+
+\subsection{Tests}
+\label{sec:regularizers-tests}
+
+The tests are in \code{tests/test_regularizers.py}.
+
+\begingroup
+\raggedright
+\begin{enumerate}
+  \item \emph{L1 and L2:} hand example, finite differences, invalid strengths.
+  \item \emph{penalty and add\_penalty\_gradients:} sums over the regularized
+        parameters only; a missing gradient raises and changes nothing.
+  \item \emph{Parameter and Dense:} stored read-only, never on the bias,
+        invalid objects rejected, an own regularizer.
+  \item \emph{fit:} the gradient of loss plus penalty against finite
+        differences, also for weights used twice; a hand-written loop with
+        batches of different size; strength 0 changes nothing, bit for bit;
+        ridge regression; an exploding penalty is reported:
+        \code{test_the_gradient_is_that_of_loss_plus_penalty},
+        \code{test_ridge_regression_reaches_the_closed_form}.
+\end{enumerate}
+\endgroup
+
+\paragraph{Mutation testing.} 33 bugs were injected into this file and its use
+in \code{Parameter}, \code{Dense} and \code{fit}: missing factors and signs,
+the penalty gradient replacing the data gradient, added twice, added after the
+step or not at all, the bias penalized, the penalty hidden in the reported
+loss or not weighted by batch size, and every missing check. One was missed at
+first (an object with only one of the two methods) and got a test. Now every
+one makes a test fail.

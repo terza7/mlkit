@@ -15,6 +15,7 @@ Contents so far:
 - `Parameter`, the `Dense` and `Dropout` layers, the `Network` container and `Module` for
   networks with a free-form `forward` (skip connections, branches, shared
   layers)
+- regularization: `Dropout`, `L1` and `L2` weight penalties
 - optimizers: SGD (momentum, Nesterov), AdaGrad, RMSProp, Adam, AdamW
 - data: `train_test_split`, mini-batches, `DataLoader`; metrics; training
   with `fit`, `evaluate`, `predict`

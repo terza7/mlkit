@@ -88,7 +88,9 @@ optimizer.step()
 The loss value and its gradient are taken at the same outputs, i.e.\ at
 the weights $\theta_t$ before the step. The step then gives
 $\theta_{t+1} = \theta_t - \eta \nabla L_b(\theta_t)$ (Section~\ref{sec:sgd})
-and clears every gradient, so no gradient is used twice.
+and clears every gradient, so no gradient is used twice. If weights have a
+penalty, its gradient is added before the step, and the history gets the
+entry \texttt{penalty} (Section~\ref{sec:regularizers-design}).
 
 \paragraph{One epoch.} \code{iterate_minibatches} draws a new permutation of
 the rows for every epoch and returns $J = \lceil N/B \rceil$ batches, so an

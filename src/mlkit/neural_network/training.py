@@ -33,6 +33,7 @@ import numpy as np
 from mlkit._validation import positive_int
 from mlkit.data import DataLoader, _check_generator, _check_same_length, iterate_minibatches
 from mlkit.neural_network.module import no_grad
+from mlkit.regularizers import add_penalty_gradients, penalty
 
 
 def _check_evaluation_loader(loader):
@@ -139,6 +140,7 @@ def fit(network, loss, optimizer, X, y=None, *, epochs, batch_size=None, random_
 
         outputs = network.forward(X_batch, training=True)
         network.backward(loss.gradient(y_batch, outputs))
+        add_penalty_gradients(network.parameters)      # regularized weights only
         optimizer.step()
 
     The loss value and its gradient are computed from the same outputs,
@@ -147,6 +149,10 @@ def fit(network, loss, optimizer, X, y=None, *, epochs, batch_size=None, random_
     as a full one. These losses are measured while the weights change, so
     they lag behind the final weights; `evaluate` gives the loss of the
     weights after the epoch.
+
+    With regularized weights the minimized objective is loss + penalty. The
+    two are reported separately, so ``"loss"`` stays comparable with
+    ``"val_loss"`` and with a run without regularization.
 
     Every argument is checked before the first step, so a mistake does not
     show up after minutes of training.
@@ -179,7 +185,8 @@ def fit(network, loss, optimizer, X, y=None, *, epochs, batch_size=None, random_
 
     Returns:
         dict[str, list[float]]: The history, one value per epoch:
-        ``"loss"``, and with validation data ``"val_loss"`` and
+        ``"loss"``, with regularized weights ``"penalty"`` (averaged over
+        the batches like the loss), and with validation data ``"val_loss"`` and
         ``"val_<name>"`` for every metric.
 
     Raises:
@@ -190,7 +197,7 @@ def fit(network, loss, optimizer, X, y=None, *, epochs, batch_size=None, random_
             rows, X and y (or X_val and y_val) differ in length, y is
             missing, metrics are given without validation data, or a
             DataLoader has no batches or comes with an argument it replaces.
-        RuntimeError: If the loss of a batch is NaN or infinite (usually a
+        RuntimeError: If the loss or the penalty of a batch is NaN or infinite (usually a
             too large learning rate); the message contains the losses of the
             epochs before. Overflow warnings of such a run are suppressed in
             favor of this error.
@@ -221,14 +228,17 @@ def fit(network, loss, optimizer, X, y=None, *, epochs, batch_size=None, random_
     if metrics and validation_data is None:
         raise ValueError("metrics are computed on validation_data; pass validation_data or drop metrics")
 
+    regularized = [parameter for parameter in network.parameters if parameter.regularizer is not None]
     history = {"loss": []}
+    if regularized:
+        history["penalty"] = []
     if validation_data is not None:
         history["val_loss"] = []
         for name in metrics:
             history[f"val_{name}"] = []
 
     for epoch in range(epochs):
-        total, n_seen = 0.0, 0
+        total, total_penalty, n_seen = 0.0, 0.0, 0
         batches = (X if isinstance(X, DataLoader)
                    else iterate_minibatches(X, y, batch_size, random_generator=random_generator))
         for X_batch, y_batch in batches:
@@ -240,18 +250,23 @@ def fit(network, loss, optimizer, X, y=None, *, epochs, batch_size=None, random_
                 batch_loss = loss.value(y_batch, outputs)
                 # Checked every batch: NaN weights would otherwise train on
                 # silently until the end.
-                if not math.isfinite(batch_loss):
+                batch_penalty = penalty(regularized)
+                if not math.isfinite(batch_loss + batch_penalty):
                     raise RuntimeError(
-                        f"training diverged in epoch {epoch + 1}: the batch loss is {batch_loss}; "
+                        f"training diverged in epoch {epoch + 1}: the batch loss is {batch_loss + batch_penalty}; "
                         f"try a smaller learning rate (losses of the epochs before: {history['loss']})"
                     )
                 network.backward(loss.gradient(y_batch, outputs))
+                add_penalty_gradients(regularized)
                 optimizer.step()
             # value * n_b, summed and divided by N: the weighted mean
             # sum (n_b / N) L_b, the loss of the whole epoch.
             total += batch_loss * len(X_batch)
+            total_penalty += batch_penalty * len(X_batch)
             n_seen += len(X_batch)
         history["loss"].append(total / n_seen)
+        if regularized:
+            history["penalty"].append(total_penalty / n_seen)
 
         if validation_data is not None:
             results = evaluate(network, loss, *validation_data, metrics=metrics)

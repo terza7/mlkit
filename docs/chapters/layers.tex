@@ -117,6 +117,9 @@ backward pass costs about twice as much as a forward pass.
         and \code{"bias"}. The property \code{parameters} returns the tuple
         \texttt{(weights, bias)}, the same objects on every access, for the
         optimizer.
+  \item \code{weight_regularizer} attaches a penalty to the weights
+        (Section~\ref{sec:regularizers}). It does not change \code{forward}
+        or \code{backward}.
 \end{itemize}
 
 \paragraph{Forward.} The input is converted to float64 and must have shape
