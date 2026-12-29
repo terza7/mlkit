@@ -13,10 +13,13 @@ None after the update, so a second ``step()`` without a new ``backward()``
 raises RuntimeError instead of silently applying the same gradient twice.
 
 Optimizers: `SGD` (optionally with momentum or Nesterov momentum),
-`AdaGrad`, `RMSProp`, `Adam` and `AdamW`.
+`AdaGrad`, `RMSProp`, `Adam` and `AdamW`. A `ParameterGroup` gives some of
+the parameters their own settings.
 
 Adding an optimizer: subclass `Optimizer` and implement `_update`. The
 public `step` does the checks, so subclasses contain only the update rule.
+The learning rate must be read with ``self._learning_rate_for(parameter)``,
+otherwise the factors of the groups have no effect.
 
 Math: docs/chapters/optimizers.tex.
 """
@@ -36,6 +39,19 @@ def _positive_float(value, name):
     value = finite_float(value, name)
     if value <= 0:
         raise ValueError(f"{name} must be positive, got {value}")
+    return value
+
+
+def _non_negative_float(value, name):
+    """Return `value` as a Python float, or raise if it is not finite and >= 0.
+
+    Raises:
+        TypeError: If `value` is not a real number (see `finite_float`).
+        ValueError: If `value` is not finite or negative.
+    """
+    value = finite_float(value, name)
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative, got {value}")
     return value
 
 
@@ -80,6 +96,72 @@ def _adaptive_step(learning_rate, grad, s, epsilon):
     return step
 
 
+class ParameterGroup:
+    """Parameters that an optimizer updates with their own settings.
+
+        weights = [p for p in network.parameters if p.name == "weights"]
+        biases = [p for p in network.parameters if p.name == "bias"]
+        optimizer = AdamW([ParameterGroup(weights),
+                           ParameterGroup(biases, weight_decay=0.0)],
+                          learning_rate=0.001, weight_decay=0.01)
+
+    A setting that is not given is taken from the optimizer. The learning
+    rate is a factor, not a value of its own:
+
+        learning rate of the group = optimizer.learning_rate * learning_rate_factor
+
+    so assigning ``optimizer.learning_rate`` (a learning-rate schedule) acts
+    on all groups and keeps their proportions.
+
+    The parameters themselves are checked by the optimizer, together with
+    those of the other groups. A group may be empty (e.g. no biases).
+
+    Args:
+        parameters (iterable of Parameter): Read once and stored as a tuple.
+        learning_rate_factor (float, optional): Keyword-only, > 0. Default 1.
+        weight_decay (float or None, optional): Keyword-only, >= 0. Replaces
+            the optimizer's weight decay; only for `AdamW`, every other
+            optimizer raises ValueError. Default None: the optimizer's value.
+
+    Attributes:
+        parameters (tuple[Parameter, ...]), learning_rate_factor (float),
+        weight_decay (float or None): As given, read-only.
+
+    Raises:
+        TypeError: If `parameters` is not iterable or a setting is not a
+            real number.
+        ValueError: If a setting is not finite, `learning_rate_factor` is not
+            positive or `weight_decay` is negative.
+    """
+
+    def __init__(self, parameters, *, learning_rate_factor=1.0, weight_decay=None):
+        try:
+            self._parameters = tuple(parameters)
+        except TypeError:
+            raise TypeError(
+                f"parameters must be an iterable of Parameter, got {type(parameters).__name__}"
+            ) from None
+
+        self._learning_rate_factor = _positive_float(learning_rate_factor, "learning_rate_factor")
+        # None: use the optimizer's value. 0.0 is a value of its own.
+        self._weight_decay = None if weight_decay is None else _non_negative_float(weight_decay, "weight_decay")
+
+    @property
+    def parameters(self):
+        """tuple[Parameter, ...]: The parameters of the group (read-only)."""
+        return self._parameters
+
+    @property
+    def learning_rate_factor(self):
+        """float: Multiplies the optimizer's learning rate (read-only)."""
+        return self._learning_rate_factor
+
+    @property
+    def weight_decay(self):
+        """float or None: Own weight decay, or None for the optimizer's (read-only)."""
+        return self._weight_decay
+
+
 class Optimizer:
     """Base class (contract) for optimizers.
 
@@ -94,18 +176,21 @@ class Optimizer:
     Args:
         parameters (iterable of Parameter): The parameters to update, e.g.
             ``network.parameters``. Read once and stored as a tuple, so a
-            generator works too.
+            generator works too. An element may also be a `ParameterGroup`:
+            parameters with their own settings.
 
     Attributes:
-        parameters (tuple[Parameter, ...]): The parameters, in the given order.
+        parameters (tuple[Parameter, ...]): The parameters, in the given
+            order, groups included one after another.
 
     Raises:
         TypeError: If `parameters` is a single Parameter (pass a tuple such
             as ``(layer.weights,)``), is not iterable, or contains anything
             that is not a Parameter.
         ValueError: If `parameters` is empty or contains the same Parameter
-            object twice (it would be updated twice per step). Two distinct
-            parameters with equal values are fine.
+            object twice, also in two groups (it would be updated twice per
+            step), or if a group has a weight_decay that the optimizer does
+            not use. Two distinct parameters with equal values are fine.
     """
 
     def __init__(self, parameters):
@@ -124,8 +209,22 @@ class Optimizer:
                 f"parameters must be an iterable of Parameter, got {type(parameters).__name__}"
             ) from None
 
+        # Groups are flattened here, so the checks below, `step` and the state
+        # of the subclasses see plain parameters only.
+        items, parameters, groups = parameters, [], []
+        for item in items:
+            if isinstance(item, ParameterGroup):
+                if item.weight_decay is not None and not self._uses_weight_decay:
+                    raise ValueError(f"{type(self).__name__} has no weight_decay; only AdamW does")
+                groups.append(item)
+                parameters.extend(item.parameters)
+            else:
+                parameters.append(item)
+        parameters = tuple(parameters)
+
         if not parameters:
             raise ValueError("an optimizer needs at least one parameter")
+
 
         for index, parameter in enumerate(parameters):
             if not isinstance(parameter, Parameter):
@@ -139,6 +238,16 @@ class Optimizer:
             raise ValueError("parameters must not contain the same Parameter twice")
 
         self.parameters = parameters
+        # Parameter -> its group; parameters given without a group are missing.
+        self._groups = {parameter: group for group in groups for parameter in group.parameters}
+
+    # Whether groups may have their own weight_decay; True only in AdamW.
+    _uses_weight_decay = False
+
+    def _learning_rate_for(self, parameter):
+        """float: The learning rate for `parameter`, with the factor of its group."""
+        group = self._groups.get(parameter)
+        return self.learning_rate if group is None else self.learning_rate * group.learning_rate_factor
 
     def step(self):
         """Update every parameter once from its gradient, then clear the gradients.
@@ -279,7 +388,7 @@ class SGD(Optimizer):
         so an update that raises leaves both unchanged.
         """
         if self.momentum == 0:
-            _descend(parameter, _product(self.learning_rate, parameter.grad))
+            _descend(parameter, _product(self._learning_rate_for(parameter), parameter.grad))
             return
         grad = parameter.grad
         velocity = self._velocities.get(parameter)
@@ -292,9 +401,9 @@ class SGD(Optimizer):
         if self.nesterov:
             step = _product(self.momentum, velocity)
             step += grad
-            step *= self.learning_rate
+            step *= self._learning_rate_for(parameter)
         else:
-            step = _product(self.learning_rate, velocity)
+            step = _product(self._learning_rate_for(parameter), velocity)
         _descend(parameter, step)
         # Stored only after the assignment succeeded. Never modified in place:
         # after the first step it is the caller's gradient array itself.
@@ -380,7 +489,7 @@ class AdaGrad(Optimizer):
         new_total = _product(grad, grad)
         if total is not None:
             new_total += total
-        _descend(parameter, _adaptive_step(self.learning_rate, grad, new_total, self.epsilon))
+        _descend(parameter, _adaptive_step(self._learning_rate_for(parameter), grad, new_total, self.epsilon))
         self._sums[parameter] = new_total
 
     def __repr__(self):
@@ -470,7 +579,7 @@ class RMSProp(Optimizer):
         new_average *= 1 - self.rho
         if average is not None:
             new_average += self.rho * average
-        _descend(parameter, _adaptive_step(self.learning_rate, grad, new_average, self.epsilon))
+        _descend(parameter, _adaptive_step(self._learning_rate_for(parameter), grad, new_average, self.epsilon))
         self._averages[parameter] = new_average
 
     def __repr__(self):
@@ -594,7 +703,7 @@ class Adam(Optimizer):
     def _update(self, parameter):
         """Apply one Adam step to `parameter` (assignment, not in place)."""
         direction, state = self._direction(parameter)
-        direction *= self.learning_rate
+        direction *= self._learning_rate_for(parameter)
         _descend(parameter, direction)
         self._states[parameter] = state
 
@@ -622,9 +731,8 @@ class AdamW(Adam):
     weight_decay per step, independent of its gradient (Loshchilov and
     Hutter). Same convention as PyTorch (decay multiplied by learning_rate).
 
-    Known limit: the decay applies to every parameter given, biases
-    included. Excluding biases needs parameter groups, which come with the
-    PyTorch-style API.
+    The decay applies to every parameter given, biases included. To exclude
+    the biases, put them into a `ParameterGroup` with ``weight_decay=0.0``.
 
     Args:
         parameters (iterable of Parameter): See `Optimizer`. Checked first.
@@ -646,16 +754,22 @@ class AdamW(Adam):
     def __init__(self, parameters, learning_rate=0.001, beta1=0.9, beta2=0.999, epsilon=1e-8,
                  weight_decay=0.01):
         super().__init__(parameters, learning_rate, beta1, beta2, epsilon)
-        value = finite_float(weight_decay, "weight_decay")
-        # 0 is allowed: it is exactly Adam.
-        if value < 0:
-            raise ValueError(f"weight_decay must be non-negative, got {value}")
-        self._weight_decay = value
+        self._weight_decay = _non_negative_float(weight_decay, "weight_decay")  # 0 is exactly Adam
 
     @property
     def weight_decay(self):
         """float: Decay rate lambda >= 0 (read-only)."""
         return self._weight_decay
+
+
+    _uses_weight_decay = True
+
+    def _weight_decay_for(self, parameter):
+        """float: The weight decay for `parameter`: that of its group, if it has one."""
+        group = self._groups.get(parameter)
+        if group is None or group.weight_decay is None:
+            return self.weight_decay
+        return group.weight_decay
 
     def _update(self, parameter):
         """Apply one AdamW step to `parameter` (assignment, not in place).
@@ -664,8 +778,8 @@ class AdamW(Adam):
         the Adam step; the state is stored only after the assignment.
         """
         direction, state = self._direction(parameter)
-        direction += self.weight_decay * parameter.value
-        direction *= self.learning_rate
+        direction += self._weight_decay_for(parameter) * parameter.value
+        direction *= self._learning_rate_for(parameter)
         _descend(parameter, direction)
         self._states[parameter] = state
 

@@ -363,8 +363,44 @@ and only the decay is left: $\theta = 0.95,\ 0.9025,\ 0.857375$.
 
 Following PyTorch, the decay is multiplied by the learning rate, so a
 learning-rate schedule scales it too. The decay applies to every parameter
-given to the optimizer, biases included; excluding them needs parameter
-groups, which come with the PyTorch-style API.
+given to the optimizer, biases included; parameter groups exclude them.
+
+\subsection{Parameter groups}
+\label{sec:parameter-groups}
+
+A \code{ParameterGroup} gives some of the parameters their own settings. The
+most common use is AdamW without decay of the biases: decay is meant to keep
+the function from becoming steep, and a bias only shifts it.
+\begin{verbatim}
+weights = [p for p in network.parameters if p.name == "weights"]
+biases = [p for p in network.parameters if p.name == "bias"]
+optimizer = AdamW([ParameterGroup(weights),
+                   ParameterGroup(biases, weight_decay=0.0)])
+\end{verbatim}
+A parameter $\theta$ in a group with the factor $c$ and the decay $\lambda_g$ is
+updated with
+\[
+  \eta_\theta = c\,\eta, \qquad
+  \lambda_\theta = \begin{cases} \lambda_g & \text{if the group has one,}\\
+                                 \lambda & \text{otherwise.} \end{cases}
+\]
+
+\paragraph{A factor instead of a learning rate.} In PyTorch every group has a
+learning rate of its own, and a schedule has to change all of them. Here
+$\eta$ exists once, so assigning \code{optimizer.learning_rate} acts on every
+group and keeps the proportions. A smaller factor is useful for layers that
+are already trained.
+
+\paragraph{Flattened at construction.} The optimizer turns the groups into one
+tuple of parameters and remembers the group of each. The checks (at least one
+parameter, none twice, also across groups), \code{step} and the state per
+parameter did not have to change. Parameters may also be given without a
+group, next to groups.
+
+\paragraph{Nothing is ignored.} A group with \code{weight_decay} in an
+optimizer other than \code{AdamW} raises \code{ValueError}, even for $0$. The
+decay $0$ is a value like any other; only \code{None} means ``as in the
+optimizer''.
 
 \subsection{Design decisions}
 \label{sec:optimizer-design}
@@ -601,6 +637,13 @@ The tests are in \code{tests/test_optimizers.py}.
         earlier step changes, 0-d parameters equal one-element arrays, and a
         step allocates at most four arrays of the size of the parameter:
         \code{test_a_step_never_writes_into_arrays_of_earlier_steps}.
+  \item \emph{Parameter groups} (\code{tests/test_parameter_groups.py}): for
+        all seven variants, a group with a factor equals an optimizer of its
+        own with that learning rate, bit for bit, also with a schedule;
+        decay per group; AdamW without decay of the biases in \code{fit}. All
+        27 bugs injected into the groups make a test fail:
+        \code{test_a_factor_equals_an_optimizer_with_that_learning_rate},
+        \code{test_adamw_without_decay_of_the_biases}.
 \end{enumerate}
 \endgroup
 
